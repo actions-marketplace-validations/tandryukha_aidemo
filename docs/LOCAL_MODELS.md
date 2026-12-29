@@ -22,6 +22,17 @@ npm install kokoro-js     # opt-in, deliberately not bundled (~400 MB installed
 AIDEMO_TTS_PROVIDER=local aidemo render <dir> --headless
 ```
 
+kokoro-js pulls in `@huggingface/transformers` 3.x, which pins `sharp` 0.34 —
+an image library speech never uses, but whose bundled libvips/libheif/librsvg
+carry high-severity advisories (GHSA-f88m-g3jw-g9cj, GHSA-rgj7-g3m4-5g8c,
+GHSA-wq5f-xc86-pv6w), so `npm audit` flags the install. Override it to the
+patched line in the `package.json` you install kokoro-js into (the GitHub
+Action and this repo already do):
+
+```json
+"overrides": { "sharp": "^0.35.5" }
+```
+
 The first `voice` run downloads the model once from huggingface.co (~90 MB at
 the default `q8` quantization; `AIDEMO_TTS_MODEL_DTYPE=fp32` gets the ~330 MB
 best-quality build) into `~/.cache/huggingface/transformersjs` (`HF_HOME`
@@ -49,6 +60,12 @@ AIDEMO_STT_MODEL=Systran/faster-whisper-small       # default: whisper-1
 With a custom base URL set, **no `OPENAI_API_KEY` is needed**. `aidemo doctor`
 reports which endpoint is in effect and warns if it's an LLM-only server that
 can't serve these calls (it pings only the endpoint you configured).
+
+Switching servers or models between runs re-voices every scene: the endpoint,
+`AIDEMO_TTS_MODEL` (and the ElevenLabs/Kokoro model and default-voice knobs) are
+part of each scene's narration cache key whenever they differ from the defaults,
+so a take never mixes two voices. Narration voiced with the default OpenAI
+setup stays cached across upgrades.
 
 **Prefer ElevenLabs voices?** Swap just the TTS half with
 `AIDEMO_TTS_PROVIDER=elevenlabs` + `ELEVENLABS_API_KEY` — captions keep using

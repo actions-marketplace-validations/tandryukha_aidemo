@@ -1,10 +1,15 @@
-import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
-import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
+import { McpServer } from "@modelcontextprotocol/server";
+import { serveStdio, StdioServerTransport } from "@modelcontextprotocol/server/stdio";
 import { z } from "zod";
-import { zodToJsonSchema } from "zod-to-json-schema";
 import { readFile } from "node:fs/promises";
 import { resolve } from "node:path";
-import { ENGINE_ROOT, engineVersion, captionsAutoOffline, chromeProfileDir } from "../config.js";
+import {
+  ENGINE_ROOT,
+  engineVersion,
+  captionsAutoOffline,
+  chromeProfileDir,
+  applyProjectEnv,
+} from "../config.js";
 import { Project, parseStoryboard } from "../project.js";
 import { StoryboardSchema, SeedCookieSchema, type SeedCookie, type Storyboard } from "../types.js";
 import { generateVoice } from "../voice.js";
@@ -34,6 +39,13 @@ import { localizeStoryboard } from "../i18n.js";
 import { scaffoldDemo, doctorReport, buildFeedback, fileFeedback } from "../distribute.js";
 import { readJson, writeJson, log, CanceledError, type SceneProgress } from "../util.js";
 import { JobManager, JobBusyError, type Job, type JobKind } from "./jobs.js";
+import { nativeRecord } from "../native/record.js";
+import { storeVideo } from "../store/video.js";
+import { storeScreenshots } from "../store/screenshots.js";
+import { checkStoreProject } from "../store/project.js";
+import { storeImagePreset, storeVideoPreset } from "../store/presets.js";
+import { validateStoreImageFile, validateStoreVideoFile } from "../store/validate.js";
+import { StoreScreenshotPresetIdSchema, StoreVideoPresetIdSchema } from "../types.js";
 
 /**
  * `aidemo mcp` — the agent interface. A stdio MCP server wrapping the same
@@ -51,6 +63,68 @@ Hit an engine bug, surprise, or workaround this session? Call the feedback
 tool (title + body — environment/log context is auto-attached) before you
 finish; skip if nothing came up. A failed job_status result also carries a
 feedbackHint pointing back here.`;
+
+/**
+ * JSON Schema for storyboard.json, generated from the engine's zod schema.
+ * Input semantics (a field with a default is optional — what an author
+ * writes), draft-07, every sub-schema inlined, and unknown keys rejected
+ * (`additionalProperties: false`): zod drops unknown keys silently, so the
+ * schema says they are not part of the contract. Same contract the
+ * zod-to-json-schema export had before the zod 4 migration.
+ */
+function storyboardJsonSchema(): Record<string, unknown> {
+  return z.toJSONSchema(StoryboardSchema, {
+    target: "draft-7",
+    io: "input",
+    unrepresentable: "any",
+    override: (ctx) => {
+      if (
+        ctx.zodSchema._zod.def.type === "object" &&
+        ctx.jsonSchema.additionalProperties === undefined
+      ) {
+        ctx.jsonSchema.additionalProperties = false;
+      }
+    },
+  }) as Record<string, unknown>;
+}
+
+/**
+ * Tool input schemas advertise `additionalProperties: false` on every object,
+ * as they did before the zod 4 migration: the MCP SDK converts zod schemas
+ * through zod's Standard JSON Schema with io:"input", which leaves objects
+ * open. Metadata only — zod still strips unknown arguments at runtime,
+ * exactly as before. (A tool without arguments registers no input schema;
+ * the SDK lists it as an empty object.)
+ */
+function closedInput<Shape extends z.ZodRawShape>(shape: Shape) {
+  for (const field of Object.values(shape)) closeObjects(field);
+  return z.object(shape).meta({ additionalProperties: false });
+}
+
+/** Mark every object schema reachable from `schema` closed (keeps existing metadata). */
+function closeObjects(schema: z.core.$ZodType, seen = new Set<unknown>()): void {
+  if (seen.has(schema)) return;
+  seen.add(schema);
+  const def = schema._zod.def as {
+    type: string;
+    shape?: Record<string, z.core.$ZodType>;
+    innerType?: z.core.$ZodType;
+    element?: z.core.$ZodType;
+    options?: z.core.$ZodType[];
+    valueType?: z.core.$ZodType;
+  };
+  if (def.type === "object") {
+    z.globalRegistry.add(schema, { ...z.globalRegistry.get(schema), additionalProperties: false });
+  }
+  const children = [
+    ...Object.values(def.shape ?? {}),
+    ...(def.options ?? []),
+    def.innerType,
+    def.element,
+    def.valueType,
+  ];
+  for (const child of children) if (child) closeObjects(child, seen);
+}
 
 type ToolResult = {
   content: Array<{ type: "text"; text: string }>;
@@ -94,7 +168,7 @@ const JOB_STATUS_SHAPE = {
   endedAt: z.string().nullable(),
   logFile: z.string(),
   logTail: z.array(z.string()),
-  result: z.record(z.unknown()).optional(),
+  result: z.record(z.string(), z.unknown()).optional(),
   error: z
     .object({
       message: z.string(),
@@ -214,28 +288,19 @@ function throwIfAborted(signal: AbortSignal): void {
   if (signal.aborted) throw new CanceledError("canceled between stages");
 }
 
-export function buildMcpServer(): { server: McpServer; jobs: JobManager } {
-  const jobs = new JobManager();
+/**
+ * One MCP server instance over the process-wide job manager. Under stdio the
+ * SDK may build more than one instance per process (a discarded
+ * `server/discover` probe, then the connection's instance), so job state lives
+ * in the shared `jobs`, never in an instance. Progress reaches clients through
+ * job_status polling; engine logging goes to stderr and the job's log file
+ * (MCP logging notifications are deprecated as of protocol 2026-07-28).
+ */
+export function buildMcpServer(jobs: JobManager = new JobManager()): { server: McpServer; jobs: JobManager } {
   const server = new McpServer(
     { name: "aidemo", version: engineVersion() },
-    { instructions: INSTRUCTIONS, capabilities: { logging: {} } }
+    { instructions: INSTRUCTIONS }
   );
-
-  // Best-effort log forwarding (throttled); job_status polling is the source
-  // of truth — many clients don't surface logging notifications.
-  const lastSent = new Map<string, number>();
-  jobs.onLine = (job, chunk) => {
-    const now = Date.now();
-    if (now - (lastSent.get(job.jobId) ?? 0) < 1000) return;
-    lastSent.set(job.jobId, now);
-    void server
-      .sendLoggingMessage({
-        level: "info",
-        logger: "aidemo",
-        data: { jobId: job.jobId, stage: job.stage, line: chunk.trim() },
-      })
-      .catch(() => {});
-  };
 
   const guidePath = guideFilePath();
 
@@ -250,21 +315,21 @@ export function buildMcpServer(): { server: McpServer; jobs: JobManager } {
         `\`topic\` (${GUIDE_TOPIC_NAMES.join(" | ")}, or any H2 heading prefix) ` +
         "for one slice instead of the whole ~1000-line guide; start with " +
         "`core`, then fetch `attention`/`polish`/`chatgpt-apps` as needed.",
-      inputSchema: {
+      inputSchema: closedInput({
         topic: z
           .string()
           .optional()
           .describe(
             `Slice: ${GUIDE_TOPIC_NAMES.join(", ")} — or an H2 heading prefix. Omit for the full guide.`
           ),
-      },
-      outputSchema: {
+      }),
+      outputSchema: z.object({
         guide: z.string(),
         engineVersion: z.string(),
         topic: z.string().optional(),
         topics: z.array(z.string()),
         sections: z.array(z.string()),
-      },
+      }),
       annotations: { readOnlyHint: true },
     },
     async ({ topic }) => {
@@ -300,13 +365,12 @@ export function buildMcpServer(): { server: McpServer; jobs: JobManager } {
       description:
         "JSON Schema for storyboard.json, generated from the engine's own " +
         "zod schema — the exact contract the engine validates against.",
-      inputSchema: {},
-      outputSchema: { schema: z.record(z.unknown()) },
+      outputSchema: z.object({ schema: z.record(z.string(), z.unknown()) }),
       annotations: { readOnlyHint: true },
     },
     async () =>
       jsonResult({
-        schema: zodToJsonSchema(StoryboardSchema, { $refStrategy: "none" }),
+        schema: storyboardJsonSchema(),
       })
   );
 
@@ -319,14 +383,14 @@ export function buildMcpServer(): { server: McpServer; jobs: JobManager } {
         "anything. Pass exactly one of: dir (uses generated/storyboard.json), " +
         "path (a storyboard file), or json (storyboard JSON as a string). " +
         "relaxed makes narration optional (probe semantics).",
-      inputSchema: {
+      inputSchema: closedInput({
         dir: z.string().optional().describe("demo dir → generated/storyboard.json"),
         path: z.string().optional().describe("path to a storyboard .json file"),
         json: z.string().optional().describe("storyboard JSON as a string"),
         relaxed: z.boolean().optional(),
         params: PARAMS_INPUT,
-      },
-      outputSchema: {
+      }),
+      outputSchema: z.object({
         valid: z.boolean(),
         storyboardPath: z.string().optional(),
         title: z.string().optional(),
@@ -336,7 +400,7 @@ export function buildMcpServer(): { server: McpServer; jobs: JobManager } {
         ),
         warnings: z.array(z.string()),
         lint: z.array(LINT_ISSUE_SHAPE).optional(),
-      },
+      }),
       annotations: { readOnlyHint: true },
     },
     async (args) => {
@@ -412,14 +476,14 @@ export function buildMcpServer(): { server: McpServer; jobs: JobManager } {
         "Run it after every storyboard edit, before probe/render. Pass exactly " +
         "one of dir / path / json. lang lints a narrations[lang] translation at " +
         "that language's speaking rate.",
-      inputSchema: {
+      inputSchema: closedInput({
         dir: z.string().optional().describe("demo dir → generated/storyboard.json"),
         path: z.string().optional().describe("path to a storyboard .json file"),
         json: z.string().optional().describe("storyboard JSON as a string"),
         lang: z.string().optional(),
         params: PARAMS_INPUT,
-      },
-      outputSchema: {
+      }),
+      outputSchema: z.object({
         issues: z.array(LINT_ISSUE_SHAPE),
         estimate: z.array(
           z.object({
@@ -433,7 +497,7 @@ export function buildMcpServer(): { server: McpServer; jobs: JobManager } {
         ),
         narrationTotalMs: z.number(),
         wordsPerSec: z.number(),
-      },
+      }),
       annotations: { readOnlyHint: true },
     },
     async (args) => {
@@ -479,7 +543,7 @@ export function buildMcpServer(): { server: McpServer; jobs: JobManager } {
         "With fromUrl the page is inspected first (no LLM): its headings become " +
         "scenes and its unique selectors become the beats + a `_candidates` list — " +
         "you then write the narration and turn the candidate hover into the real click.",
-      inputSchema: {
+      inputSchema: closedInput({
         name: z.string().describe("demo name (creates demos/<name>/)"),
         dir: z.string().optional(),
         force: z.boolean().optional(),
@@ -490,14 +554,16 @@ export function buildMcpServer(): { server: McpServer; jobs: JobManager } {
           .object({ width: z.number(), height: z.number() })
           .optional()
           .describe("fromUrl: viewport (default 1280x720)"),
-      },
-      outputSchema: {
+      }),
+      outputSchema: z.object({
         demoDir: z.string(),
         storyboardPath: z.string(),
         briefPath: z.string(),
-      },
+      }),
     },
     async (args) => {
+      // fromUrl launches Chrome: honour the target repo's .env (#77).
+      if (args.dir && !jobs.running()) await applyProjectEnv(args.dir);
       const demoDir = await scaffoldDemo(
         args.dir ? resolve(args.dir) : process.cwd(),
         args.name,
@@ -523,16 +589,28 @@ export function buildMcpServer(): { server: McpServer; jobs: JobManager } {
     {
       title: "Environment preflight",
       description:
-        "Check prereqs: node, ffmpeg, Chrome, TTS/STT endpoint (flags " +
-        "LLM-only servers like Ollama), API key, playwright, installed skill.",
-      inputSchema: {
+        "Check prereqs: node, ffmpeg, Chrome (or the AIDEMO_CHROME_CHANNEL / " +
+        "AIDEMO_CHROME_EXECUTABLE browser in use), TTS/STT endpoint (flags " +
+        "LLM-only servers like Ollama), API key, playwright + its ffmpeg " +
+        "helper (records the take; installed on the first take unless " +
+        "AIDEMO_NO_AUTO_INSTALL=1), installed skill.",
+      inputSchema: closedInput({
         dir: z.string().optional().describe("repo to check for an installed skill"),
-      },
-      outputSchema: {
+      }),
+      outputSchema: z.object({
         engineVersion: z.string(),
         node: z.string(),
         ffmpeg: z.string().nullable(),
         chrome: z.string().nullable(),
+        browser: z.object({
+          source: z.enum(["default", "channel", "executable"]),
+          channel: z.string().optional(),
+          executablePath: z.string().optional(),
+          description: z.string(),
+          found: z.boolean(),
+          version: z.string().optional(),
+          error: z.string().optional(),
+        }),
         gh: z.string().nullable(),
         endpoint: z.object({
           url: z.string(),
@@ -545,6 +623,18 @@ export function buildMcpServer(): { server: McpServer; jobs: JobManager } {
           elevenLabsKey: z.enum(["set", "missing"]).optional(),
         }),
         playwright: z.boolean(),
+        recorderFfmpeg: z
+          .object({
+            found: z.boolean(),
+            path: z.string(),
+            revision: z.string(),
+            install: z.string().describe("exact command to install it"),
+            autoInstall: z
+              .boolean()
+              .describe("the first take installs it (off with AIDEMO_NO_AUTO_INSTALL=1)"),
+          })
+          .nullable()
+          .describe("Playwright's ffmpeg helper the built-in capture records with"),
         skill: z.object({
           target: z.string(),
           installed: z
@@ -555,13 +645,16 @@ export function buildMcpServer(): { server: McpServer; jobs: JobManager } {
             .nullable(),
         }),
         ok: z.boolean(),
-      },
+      }),
       annotations: { readOnlyHint: true },
     },
-    async (args) =>
-      jsonResult(
+    async (args) => {
+      // Report the env the pipeline would actually run with for this repo (#77).
+      if (args.dir && !jobs.running()) await applyProjectEnv(args.dir);
+      return jsonResult(
         (await doctorReport(args.dir)) as unknown as Record<string, unknown>
-      )
+      );
+    }
   );
 
   server.registerTool(
@@ -575,7 +668,7 @@ export function buildMcpServer(): { server: McpServer; jobs: JobManager } {
         "Owner/repo come from the repo's origin remote; the demo name from the " +
         "directory basename. Pair with the demo-publish workflow so CI keeps " +
         "the URLs fresh. See docs/EMBEDS.md.",
-      inputSchema: {
+      inputSchema: closedInput({
         dir: DIR_INPUT,
         repo: z
           .string()
@@ -585,8 +678,8 @@ export function buildMcpServer(): { server: McpServer; jobs: JobManager } {
           .string()
           .optional()
           .describe("still-frame basename under stills/ (default: poster)"),
-      },
-      outputSchema: {
+      }),
+      outputSchema: z.object({
         owner: z.string(),
         repo: z.string(),
         demo: z.string(),
@@ -597,6 +690,7 @@ export function buildMcpServer(): { server: McpServer; jobs: JobManager } {
           mp4: z.string(),
           still: z.string(),
           pagesMp4: z.string(),
+          pagesVtt: z.string().describe("captions for the <video> embed's <track>"),
           pagesBase: z.string(),
         }),
         snippets: z.object({
@@ -609,7 +703,7 @@ export function buildMcpServer(): { server: McpServer; jobs: JobManager } {
           present: z.boolean(),
           template: z.string(),
         }),
-      },
+      }),
       annotations: { readOnlyHint: true },
     },
     async (args) => {
@@ -640,7 +734,7 @@ export function buildMcpServer(): { server: McpServer; jobs: JobManager } {
         "network call. Call this whenever something felt broken, surprising, " +
         "or needed a workaround; skip it if the session was clean. Set dryRun " +
         "to preview the assembled title/body without filing anything.",
-      inputSchema: {
+      inputSchema: closedInput({
         title: z.string().describe("short issue title"),
         body: z
           .string()
@@ -661,15 +755,15 @@ export function buildMcpServer(): { server: McpServer; jobs: JobManager } {
           .boolean()
           .optional()
           .describe("assemble the title/body but don't file anything — preview only"),
-      },
-      outputSchema: {
+      }),
+      outputSchema: z.object({
         filed: z.boolean(),
         title: z.string(),
         body: z.string(),
         url: z.string().optional(),
         localPath: z.string().optional(),
         message: z.string(),
-      },
+      }),
     },
     async (args) => {
       const demoDir = args.dir ? resolve(args.dir) : null;
@@ -693,11 +787,11 @@ export function buildMcpServer(): { server: McpServer; jobs: JobManager } {
         "compose), log tail, and final result or error (with failure-artifact " +
         "paths and, on a genuine failure, a feedbackHint pointing at the " +
         "feedback tool) of a pipeline job.",
-      inputSchema: {
+      inputSchema: closedInput({
         jobId: z.string(),
         tailLines: z.number().optional().describe("log lines to return (default 40)"),
-      },
-      outputSchema: JOB_STATUS_SHAPE,
+      }),
+      outputSchema: z.object(JOB_STATUS_SHAPE),
       annotations: { readOnlyHint: true },
     },
     async (args) => {
@@ -718,8 +812,7 @@ export function buildMcpServer(): { server: McpServer; jobs: JobManager } {
     {
       title: "List jobs",
       description: "All jobs this server session, newest last.",
-      inputSchema: {},
-      outputSchema: {
+      outputSchema: z.object({
         jobs: z.array(
           z.object({
             jobId: z.string(),
@@ -731,7 +824,7 @@ export function buildMcpServer(): { server: McpServer; jobs: JobManager } {
             endedAt: z.string().nullable(),
           })
         ),
-      },
+      }),
       annotations: { readOnlyHint: true },
     },
     async () =>
@@ -756,8 +849,8 @@ export function buildMcpServer(): { server: McpServer; jobs: JobManager } {
         "Best-effort cancel (checked between actions/scenes/stages). A " +
         "mid-record cancel salvages the partial timeline + footage. The job " +
         "settles asynchronously — poll job_status for the final state.",
-      inputSchema: { jobId: z.string() },
-      outputSchema: JOB_STATUS_SHAPE,
+      inputSchema: closedInput({ jobId: z.string() }),
+      outputSchema: z.object(JOB_STATUS_SHAPE),
     },
     async (args) => {
       const job = jobs.cancel(args.jobId);
@@ -782,12 +875,15 @@ export function buildMcpServer(): { server: McpServer; jobs: JobManager } {
         description:
           `${description} Returns a jobId immediately — poll job_status. ` +
           `Rejects if another job is running.`,
-        inputSchema: inputShape,
-        outputSchema: JOB_START_SHAPE,
+        inputSchema: closedInput(inputShape),
+        outputSchema: z.object(JOB_START_SHAPE),
       },
       (async (args: z.infer<z.ZodObject<Shape>>) => {
         const project = new Project((args as { dir: string }).dir);
         await project.ensureDirs();
+        // The demo's own .env, as the CLI run from its repo would see it
+        // (#77). Never swapped under a running job — startJob rejects anyway.
+        if (!jobs.running()) await applyProjectEnv(project.dir);
         try {
           const job = jobs.startJob(kind, project, makeRunner(project, args));
           return jsonResult({
@@ -958,19 +1054,19 @@ export function buildMcpServer(): { server: McpServer; jobs: JobManager } {
         "and selectors become scenes (cut at navigations and async payoffs), narration " +
         "is left as placeholders, and `_notes` lists what was approximated. No LLM, " +
         "no browser. Then write the narration and probe.",
-      inputSchema: {
+      inputSchema: closedInput({
         file: z.string().describe("absolute path to trace.zip or the test file"),
         name: z.string().describe("demo name (creates demos/<name>/)"),
         dir: z.string().optional().describe("repo to scaffold into (default: server cwd)"),
         force: z.boolean().optional(),
-      },
-      outputSchema: {
+      }),
+      outputSchema: z.object({
         demoDir: z.string(),
         storyboardPath: z.string(),
         steps: z.number(),
         scenes: z.number(),
         notes: z.array(z.string()),
-      },
+      }),
     },
     async (args) => {
       try {
@@ -1079,6 +1175,8 @@ export function buildMcpServer(): { server: McpServer; jobs: JobManager } {
           ...(walkthrough ? { walkthrough } : {}),
           timeline: lp.timelinePath,
           captionsSrt: lp.captionsSrtPath,
+          // Sidecars timed to the final video (+ the embedded track's language).
+          captions: report.captions,
           report: lp.reportPath,
           durationMs: report.durationMs,
           // warningCount lets an orchestrating agent gate on the render
@@ -1131,6 +1229,7 @@ export function buildMcpServer(): { server: McpServer; jobs: JobManager } {
         .boolean()
         .optional()
         .describe("approximate captions from the script — no network/STT"),
+      alignScript: z.boolean().optional().describe("use script spelling and punctuation with STT word timing"),
       params: PARAMS_INPUT,
       lang: LANG_INPUT,
     },
@@ -1142,7 +1241,7 @@ export function buildMcpServer(): { server: McpServer; jobs: JobManager } {
         if (args.offline) {
           await generateCaptionsOffline(lp, sb, sceneProgress(job));
         } else {
-          await generateCaptions(lp, sb, sceneProgress(job));
+          await generateCaptions(lp, sb, { ...sceneProgress(job), alignScript: args.alignScript });
         }
         return {
           srt: lp.captionsSrtPath,
@@ -1154,7 +1253,7 @@ export function buildMcpServer(): { server: McpServer; jobs: JobManager } {
 
   registerJob(
     "compose",
-    "Trim, sync, mux and caption into output/final-demo.mp4.",
+    "Trim, sync, mux and caption into output/final-demo.mp4 (+ final-demo.srt/.vtt timed to it).",
     {
       dir: DIR_INPUT,
       gif: z.boolean().optional().describe("also export output/final-demo.gif"),
@@ -1172,6 +1271,8 @@ export function buildMcpServer(): { server: McpServer; jobs: JobManager } {
         return {
           output: lp.outputPath,
           ...(gifPath ? { gif: gifPath } : {}),
+          // Sidecars timed to the final video (+ the embedded track's language).
+          captions: report.captions,
           report: lp.reportPath,
           durationMs: report.durationMs,
           // warningCount lets an orchestrating agent gate on the render
@@ -1240,6 +1341,137 @@ export function buildMcpServer(): { server: McpServer; jobs: JobManager } {
       jobs.runStage(job, "stills", async () => ({
         stills: await extractStills(project, { outDir: args.out }),
       }))
+  );
+
+  // --- Native capture + store media (generated/store.json) -------------------
+  registerJob(
+    "native_record",
+    "Record one clip per scene of generated/store.json on an iOS Simulator or " +
+      "Android emulator, each driven by the scene's Maestro flow (or simctl/adb " +
+      "steps) → recordings/native/<scene>.mp4 + generated/native-timeline.json " +
+      "(Maestro command timings as marks). Uses the booted device unless boot is set.",
+    {
+      dir: DIR_INPUT,
+      only: z.array(z.string()).optional().describe("re-record only these scene ids"),
+      device: z.string().optional().describe("simulator UDID/name or adb serial/AVD (overrides device.id)"),
+      boot: z.boolean().optional().describe("boot the device if it isn't running (shut down again after)"),
+    },
+    (project, args) => async (job) =>
+      jobs.runStage(job, "native_record", async () => {
+        const tl = await nativeRecord(project, {
+          only: args.only,
+          deviceId: args.device,
+          boot: args.boot,
+          signal: job.controller.signal,
+          ...sceneProgress(job),
+        });
+        return {
+          timeline: project.p("generated", "native-timeline.json"),
+          device: tl.device,
+          scenes: tl.scenes.map((s) => ({ id: s.id, clip: s.clip, durationMs: s.durationMs, marks: s.marks.length, still: s.still })),
+        };
+      })
+  );
+
+  registerJob(
+    "store_video",
+    "Edit the native clips into store videos (App Store App Preview 886x1920, " +
+      "Google Play promo 1080x1920/1920x1080): speed ramps, no still frame over " +
+      "maxStillMs unless held, burned-in text captions (lang = localized text " +
+      "swap), end card, silent stereo AAC, exact store encode. Fails on any spec " +
+      "violation. Returns files, poster + ASC poster timecode, report paths.",
+    {
+      dir: DIR_INPUT,
+      presets: z.array(StoreVideoPresetIdSchema).optional().describe("default: store.json video.presets"),
+      lang: z.string().optional().describe("use scenes' localized captions"),
+    },
+    (project, args) => async (job) =>
+      jobs.runStage(job, "store_video", async () => ({
+        videos: (await storeVideo(project, { presets: args.presets, lang: args.lang, ...sceneProgress(job) })).map((r) => ({
+          preset: r.preset,
+          file: r.file,
+          poster: r.poster,
+          posterTimeCode: r.posterTimeCode,
+          durationMs: r.durationMs,
+          report: r.reportFile,
+          warnings: r.report.warnings,
+        })),
+      }))
+  );
+
+  registerJob(
+    "store_screenshots",
+    "Render store screenshot sets (ios-6.9 1320x2868, play-phone 1080x1920, …) " +
+      "and the Play feature graphic (1024x500) from raw device frames: headline + " +
+      "zoomed/bleeding device frame, brand fonts/colours. Every file is checked " +
+      "(exact size, opaque RGB, byte cap).",
+    {
+      dir: DIR_INPUT,
+      presets: z.array(StoreScreenshotPresetIdSchema).optional().describe("default: store.json screenshots.presets"),
+      lang: z.string().optional().describe("use shots' localized headlines"),
+    },
+    (project, args) => async (job) =>
+      jobs.runStage(job, "store_screenshots", async () => ({
+        screenshots: (await storeScreenshots(project, { presets: args.presets, lang: args.lang })).map((r) => ({
+          preset: r.preset,
+          id: r.id,
+          file: r.file,
+          screenFraction: Math.round(r.screenFraction * 100) / 100,
+          warnings: r.report.warnings,
+        })),
+      }))
+  );
+
+  server.registerTool(
+    "store_check",
+    {
+      title: "Check a store project (no device)",
+      description:
+        "Validate <dir>/generated/store.json — schema plus cross-references (flow/clip/icon " +
+        "files exist, scene ids unique, screenshot sources resolve). Run after every edit.",
+      inputSchema: closedInput({ dir: DIR_INPUT }),
+      annotations: { readOnlyHint: true },
+    },
+    (async (args: { dir: string }) => {
+      const project = new Project(args.dir);
+      let raw: unknown;
+      try {
+        raw = await readJson<unknown>(project.p("generated", "store.json"));
+      } catch (err) {
+        return errorResult({ message: (err as Error).message });
+      }
+      const res = checkStoreProject(raw, project);
+      return res.ok
+        ? jsonResult({ valid: true, title: res.store.title, scenes: res.store.scenes.length, warnings: res.warnings })
+        : jsonResult({ valid: false, issues: res.issues, warnings: res.warnings });
+    }) as never
+  );
+
+  server.registerTool(
+    "store_validate",
+    {
+      title: "Check a file against a store spec",
+      description:
+        "ffprobe/PNG-header check of one video or image against a store preset " +
+        "(app-store-preview, play-promo-portrait, ios-6.9, play-phone, play-feature-graphic, …). " +
+        "Returns errors (would be rejected), warnings and facts.",
+      inputSchema: closedInput({
+        file: z.string().describe("absolute path to an .mp4/.mov or .png/.jpg"),
+        preset: z.string().describe("store preset id"),
+      }),
+      annotations: { readOnlyHint: true },
+    },
+    (async (args: { file: string; preset: string }) => {
+      try {
+        const file = resolve(args.file);
+        const report = /\.(mp4|mov|m4v)$/i.test(file)
+          ? await validateStoreVideoFile(file, storeVideoPreset(args.preset))
+          : await validateStoreImageFile(file, storeImagePreset(args.preset));
+        return jsonResult({ valid: report.errors.length === 0, ...report });
+      } catch (err) {
+        return errorResult({ message: (err as Error).message });
+      }
+    }) as never
   );
 
   registerJob(
@@ -1375,6 +1607,7 @@ export function buildMcpServer(): { server: McpServer; jobs: JobManager } {
         });
         const file = project.p("logs", `inspect-${stamp}.json`);
         await writeJson(file, res);
+        if (res.target.status === "blocked") log(`inspect blocked: ${res.target.reason}`);
         log(`inspect: ${res.elements.length} element(s), ${res.headings.length} heading(s) → ${file}`);
         return { ...res, file };
       })
@@ -1412,11 +1645,7 @@ export function buildMcpServer(): { server: McpServer; jobs: JobManager } {
         {
           uri: uri.href,
           mimeType: "application/json",
-          text: JSON.stringify(
-            zodToJsonSchema(StoryboardSchema, { $refStrategy: "none" }),
-            null,
-            2
-          ),
+          text: JSON.stringify(storyboardJsonSchema(), null, 2),
         },
       ],
     })
@@ -1425,9 +1654,30 @@ export function buildMcpServer(): { server: McpServer; jobs: JobManager } {
   return { server, jobs };
 }
 
-/** Run the stdio server until the client disconnects. Never resolves. */
+/**
+ * The process's stdio wire, reporting when the connection ends. serveStdio
+ * owns the wire and closes it when the connection is over (stdin EOF, a
+ * broken stdout, an oversized message, or the connection's server closing);
+ * discarding a `server/discover` probe instance never closes it.
+ */
+class ProcessStdioTransport extends StdioServerTransport {
+  constructor(private readonly onEnd: () => void) {
+    super();
+  }
+
+  override async close(): Promise<void> {
+    await super.close();
+    this.onEnd();
+  }
+}
+
+/**
+ * Run the stdio server until the client disconnects. Never resolves.
+ * serveStdio answers both protocol eras: a 2025-era client (`initialize`
+ * handshake, what deployed clients speak) and a 2026-07-28 client.
+ */
 export async function runMcpServer(): Promise<void> {
-  const { server, jobs } = buildMcpServer();
+  const jobs = new JobManager();
   let shuttingDown = false;
   const shutdown = () => {
     if (shuttingDown) return;
@@ -1450,8 +1700,9 @@ export async function runMcpServer(): Promise<void> {
   };
   process.stdin.on("end", shutdown);
   process.stdin.on("close", shutdown);
-  server.server.onclose = shutdown;
-  const transport = new StdioServerTransport();
-  await server.connect(transport);
+  serveStdio(() => buildMcpServer(jobs).server, {
+    transport: new ProcessStdioTransport(shutdown),
+    onerror: (err) => log(`mcp: ${err.message}`),
+  });
   await new Promise(() => {}); // lives until shutdown() exits the process
 }

@@ -103,8 +103,10 @@ storyboard.json
    → compose   trim idle · sync · auto-zoom · cards · caption · mux → output/final-demo.mp4
 ```
 
-**4 · What you get** — `output/final-demo.mp4`, plus a README-ready GIF
-(`aidemo gif`) and named stills (`aidemo stills`) from the same take. UI changed?
+**4 · What you get** — `output/final-demo.mp4` with `final-demo.srt`/`.vtt`
+captions beside it (timed to the video; `captions.track` also embeds them as a
+subtitle track viewers can toggle), plus a README-ready GIF (`aidemo gif`) and
+named stills (`aidemo stills`) from the same take. UI changed?
 Re-run against the same storyboard — no re-recording by hand.
 
 The design goal: demos that look **human-made and snappy**, not like an AI
@@ -122,6 +124,36 @@ replay with a smooth animated cursor).
   `gh release upload v1.4.0 demos/whats-new/output/final-demo.mp4`.
 - **Customer & prospect demos** — personalized flows against your real app:
   localhost, auth walls, your own logged-in Chrome; nothing leaves the machine.
+- **App Store & Google Play media** — see [Native apps & store media](#native-apps--store-media).
+
+## Native apps & store media
+
+For a **native iOS or Android app**, aidemo records the iOS Simulator
+(`simctl recordVideo`) or the Android emulator (`adb screenrecord`) while your
+own **Maestro** flows drive it, then edits the clips into store-ready media:
+
+- **App Store App Preview** (886×1920, 15–30 s, 30 fps H.264 + stereo AAC,
+  poster frame + its ASC timecode) and **Google Play promo** (1080×1920 or
+  1920×1080, YouTube-ready) — validated against the store spec; a file that
+  would be rejected fails the run.
+- **Made for muted autoplay**: burned-in captions rendered from text (a new
+  language is a text swap: `--lang ru`), speed ramps on labelled dead time
+  (typing, waiting), no still frame over ~0.7 s unless you mark it a hold,
+  an end card with icon, name and one line. No voiceover needed.
+- **Screenshot sets**: iOS 6.9" (1320×2868), Play phone (1080×1920), Play
+  feature graphic (1024×500) — headline + zoomed device frame that bleeds off the
+  edge so UI text is readable at search-thumbnail size; brand fonts and colours.
+
+```bash
+aidemo store-check        demos/store       # generated/store.json: scenes → Maestro flows, captions, shots
+aidemo native-record      demos/store       # one clip per scene on the booted simulator/emulator (--boot to start one)
+aidemo store-video        demos/store       # → output/store/app-store-preview.mp4 (+ poster, report)
+aidemo store-screenshots  demos/store       # → output/store/screenshots/ios-6.9/01-….png
+aidemo store-validate some.mp4 --preset app-store-preview   # check any file
+```
+
+Recipe: [docs/recipes/app-store-preview.md](docs/recipes/app-store-preview.md) ·
+reference: `aidemo guide --topic store`.
 
 ## Render in CI (self-maintaining demos)
 
@@ -152,7 +184,7 @@ A bundled fixture store (search → results → cart → checkout) that renders 
 finished demo with zero external dependencies:
 
 ```bash
-npm install                                # Node 20+, system Chrome, ffmpeg on PATH
+npm install                                # Node 22.12+, system Chrome, ffmpeg on PATH
 node examples/local-demo/serve.mjs         # terminal 1: fixture on :8787
 node bin/aidemo.mjs render examples/local-demo --headless   # terminal 2
 open examples/local-demo/output/final-demo.mp4   # xdg-open on Linux, start on Windows
@@ -161,7 +193,11 @@ open examples/local-demo/output/final-demo.mp4   # xdg-open on Linux, start on W
 Voice/captions need `OPENAI_API_KEY` in `.env` — **or** `AIDEMO_TTS_PROVIDER=local`
 (no key, offline), **or** `OPENAI_BASE_URL` at a local server. See
 [docs/LOCAL_MODELS.md](docs/LOCAL_MODELS.md). No Playwright browser download is
-needed — the engine uses your system Chrome (`channel: "chrome"`).
+needed — the engine uses your system Chrome (`channel: "chrome"`; see
+[Setup](#setup) to use a different browser). The one Playwright download is
+its ~2 MB ffmpeg helper, which encodes the take: the first take installs it
+automatically (`AIDEMO_NO_AUTO_INSTALL=1` to manage it yourself with
+`npx playwright install ffmpeg`).
 
 [![Quickstart output — the bundled fixture rendered end-to-end](docs/quickstart.gif)](https://github.com/tandryukha/aidemo/releases/download/v0.3.0/quickstart-demo.mp4)
 
@@ -187,6 +223,9 @@ aidemo compose <dir>          # trim + sync + zoom + cards + caption + mux → f
 aidemo gif     <dir>          # final-demo.mp4 → README-ready GIF (autoplays on GitHub)
 aidemo frames  <dir>          # evenly spaced PNGs from the video for review (--source raw)
 aidemo render  <dir>          # voice → record → captions → compose
+aidemo native-record <dir>    # iOS Simulator / Android emulator take, one clip per scene (Maestro)
+aidemo store-video <dir>      # → App Store App Preview / Play promo, spec-validated
+aidemo store-screenshots <dir> # → store screenshot sets + Play feature graphic
 aidemo guide                  # print the canonical authoring guide
 aidemo doctor                 # check Node, ffmpeg, Chrome, voice endpoint
 ```
@@ -212,8 +251,12 @@ Codex).
   [docs/AUTHORING.md](docs/AUTHORING.md) version-matched from the engine (can't go
   stale); `get_storyboard_schema`, `validate_storyboard`, `init_demo`, `doctor`.
 - **Pipeline tools run as jobs** — `probe`/`record`/`render`/`voice`/`captions`/
-  `compose`/`gif` return a `jobId` immediately; `job_status` reports stage,
+  `compose`/`gif` (and `native_record`/`store_video`/`store_screenshots`) return a `jobId` immediately; `job_status` reports stage,
   per-scene progress, and (on failure) the screenshot/frame-dump paths.
+- **`.env` works like the CLI** — the server loads its cwd's and the engine's
+  `.env` at startup, and since MCP clients often start it outside your repo, each
+  tool given a demo dir also applies that repo's `.env` (nearest one walking up
+  from the demo dir to the repo root). `doctor {dir}` shows the result.
 
 ## Why it's built this way
 
@@ -244,7 +287,9 @@ Codex).
 
 ## Setup
 
-Prereqs: **Node 20+**, **Google Chrome**, **ffmpeg + ffprobe** on `PATH`.
+Prereqs: **Node 22.12+**, **Google Chrome**, **ffmpeg + ffprobe** on `PATH`. The
+first take also fetches Playwright's ~2 MB ffmpeg helper, which encodes the
+recording (once per Playwright version; `AIDEMO_NO_AUTO_INSTALL=1` opts out).
 Developed and tested on macOS; Linux works for the default (Playwright) capture
 and `--capture obs`. Run `aidemo doctor` to check your setup.
 
@@ -252,6 +297,22 @@ and `--capture obs`. Run `aidemo doctor` to check your setup.
 npm install
 cp .env.example .env      # add OPENAI_API_KEY, or use AIDEMO_TTS_PROVIDER=local (no key)
 ```
+
+**Choosing the browser.** Every launch (recording, `inspect`, caption/card
+rasterizing) uses system Google Chrome by default. Two env vars (shell or
+`.env`) override that, highest precedence first:
+
+- `AIDEMO_CHROME_EXECUTABLE=/path/to/chrome` — an explicit Chromium-based binary.
+- `AIDEMO_CHROME_CHANNEL=<channel>` — a Playwright channel: `chrome` (default),
+  `chrome-beta`, `chrome-dev`, `chrome-canary`, `msedge`, `msedge-beta`,
+  `msedge-dev`, `msedge-canary`, or `chromium`. `chromium` (Chrome for Testing)
+  is the fix when an enterprise-managed Chrome closes automated sessions after
+  a few seconds ("Target page, context or browser has been closed"); it needs a
+  one-time `npx playwright install chromium`.
+
+`aidemo doctor` reports which browser will be used and whether it was found.
+`aidemo login` opens the same browser, so the profile you log into matches the
+one you record with.
 
 ## Project layout (per demo)
 
@@ -261,7 +322,7 @@ demos/<name>/          ← your working area (untracked; scaffold with `aidemo i
   generated/  storyboard.json  timeline.json  captions.{srt,vtt,cues.json}
   recordings/ raw.webm (or raw.mp4 for native/OBS capture)
   audio/      scene-*.mp3  narration.mp3  voice.json
-  output/     final-demo.mp4
+  output/     final-demo.mp4  final-demo.{srt,vtt} (captions timed to the video)
   logs/       <command>.log  fail-<scene>-<n>.{png,json} (on a failed action)
 ```
 
@@ -271,12 +332,14 @@ demos/<name>/          ← your working area (untracked; scaffold with `aidemo i
   `postinstall`/`preinstall`).
 - **Network is user-initiated only:** `api.openai.com` (only `voice`/`captions`,
   your key — or a local server via `OPENAI_BASE_URL`), `api.elevenlabs.io` (opt-in),
-  `huggingface.co` (download-only, once, for `AIDEMO_TTS_PROVIDER=local`), and
+  `huggingface.co` (download-only, once, for `AIDEMO_TTS_PROVIDER=local`),
+  `cdn.playwright.dev` (download-only, once per Playwright version: the ~2 MB
+  ffmpeg helper that encodes the take; off with `AIDEMO_NO_AUTO_INSTALL=1`), and
   `github.com` (your own `gh`, for `aidemo feedback`). Recording/composing are
-  fully local. The MCP server is **stdio-only** — no listener.
-- **Small, auditable surface:** ~20 source files, 7 runtime deps, MIT. Pin an
-  immutable ref if you're wary of the moving `#stable` tag:
-  `npx -y github:tandryukha/aidemo#v0.14.0` (any released tag).
+  otherwise fully local. The MCP server is **stdio-only** — no listener.
+- **Small, auditable surface:** ~50 source files, 7 runtime deps (11 packages
+  installed in all), MIT. Pin an immutable ref if you're wary of the moving
+  `#stable` tag: `npx -y github:tandryukha/aidemo#v0.20.1` (any released tag).
 - Full detail: [docs/LOCAL_MODELS.md](docs/LOCAL_MODELS.md#what-leaves-the-machine)
   · report vulnerabilities privately per [SECURITY.md](SECURITY.md).
 
@@ -290,14 +353,17 @@ demos/<name>/          ← your working area (untracked; scaffold with `aidemo i
 
 Shipped: the **GitHub Action** (CI re-render), cinematic polish (auto-zoom,
 scroll easing, music ducking, intro/outro cards, motion blur, post-hoc cursor
-control), native/OBS capture, the agent-neutral **MCP server** + authoring guide,
+control), native/OBS capture, **iOS Simulator / Android emulator capture with
+App Store / Google Play exports**, the agent-neutral **MCP server** + authoring guide,
 ElevenLabs and **in-process local voice** providers, and the **Claude Code plugin**.
 
 ## Contributing
 
 Issues and PRs welcome — see [CONTRIBUTING.md](CONTRIBUTING.md) for dev setup, the
 smoke test, and the DCO sign-off requirement. Recording-session feedback has a fast
-path: `aidemo feedback demos/<name>` pre-fills a structured issue.
+path: `aidemo feedback demos/<name>` pre-fills a structured issue. Blocked in the
+meantime? `aidemo guide --topic troubleshooting` covers the local workarounds
+(per-stage re-runs, pinning a release, running a patched checkout).
 
 ## License
 

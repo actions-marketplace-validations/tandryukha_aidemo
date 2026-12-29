@@ -9,8 +9,8 @@ branding:
 
 # This is a COMPOSITE action — it runs on the calling job's runner, so that
 # runner must provide the engine's prerequisites:
-#   * Node.js 20+ and npm on PATH (ubuntu-latest ships this; or run
-#     actions/setup-node before this action for a pinned version)
+#   * Node.js 22.12+ and npm on PATH (the action sets up Node 22 itself when
+#     the runner's Node is older; run actions/setup-node first to pin another)
 #   * Google Chrome / Chromium (recorder uses `channel: "chrome"`)
 #   * ffmpeg + ffprobe on PATH
 # ubuntu-latest ships Chrome but NOT ffmpeg — add a step to install it before
@@ -63,8 +63,8 @@ inputs:
     description: >-
       Use an already-checked-out engine at this path instead of installing from
       GitHub. Its dependencies must already be installed (e.g. `npm ci`), and for
-      tts=local kokoro-js must be resolvable from it. Mainly for the engine's own
-      self-test; leave empty for consumer use.
+      tts=local kokoro-js must be resolvable from it or from working-directory.
+      Mainly for the engine's own self-test; leave empty for consumer use.
     required: false
     default: ""
   openai-api-key:
@@ -82,6 +82,11 @@ outputs:
   media:
     description: Newline-separated list of rendered media files (mp4/gif).
     value: ${{ steps.render.outputs.media }}
+  captions:
+    description: >-
+      Newline-separated list of caption files written next to the rendered
+      videos (final-demo.srt / final-demo.vtt, timed to the final video).
+    value: ${{ steps.render.outputs.captions }}
   engine-bin:
     description: Absolute path to the aidemo CLI entry the action ran.
     value: ${{ steps.engine.outputs.bin }}
@@ -89,6 +94,27 @@ outputs:
 runs:
   using: composite
   steps:
+    # The engine needs Node 22.12+ (openai 7, commander 15; Node 20 is
+    # end-of-life). Only when the runner's Node is older, set up the active LTS
+    # (26), so a job that pinned a newer Node with its own setup-node keeps it.
+    - name: Check Node.js version
+      id: node
+      shell: bash
+      run: |
+        if node -e 'const [a, b] = process.versions.node.split(".").map(Number);
+            process.exit(a > 22 || (a === 22 && b >= 12) ? 0 : 1)' 2>/dev/null; then
+          echo "ok=true" >> "$GITHUB_OUTPUT"
+        else
+          echo "ok=false" >> "$GITHUB_OUTPUT"
+          echo "::notice::Node $(node --version 2>/dev/null || echo 'not found') is older than 22.12 — setting up Node 26 for aidemo"
+        fi
+
+    - name: Set up Node.js 26
+      if: steps.node.outputs.ok != 'true'
+      uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+      with:
+        node-version: 26
+
     - name: Resolve aidemo engine
       id: engine
       shell: bash
@@ -116,15 +142,25 @@ runs:
           # the engine drives system Chrome, so Playwright needs no browser download).
           home="${RUNNER_TEMP}/aidemo-engine"
           mkdir -p "$home"
-          ( cd "$home" && npm init -y >/dev/null 2>&1 || true )
+          # kokoro-js -> @huggingface/transformers 3.x pins sharp 0.34, whose
+          # bundled libvips/libheif/librsvg carry high-severity advisories
+          # (GHSA-f88m-g3jw-g9cj, GHSA-rgj7-g3m4-5g8c, GHSA-wq5f-xc86-pv6w).
+          # Speech never touches sharp; override it to the patched line anyway.
+          printf '%s\n' '{"name":"aidemo-engine","private":true,"overrides":{"sharp":"^0.35.5"}}' > "$home/package.json"
           pkgs=("github:tandryukha/aidemo#${ENGINE_REF}")
           if [ "$TTS" = "local" ]; then pkgs+=("kokoro-js"); fi
           echo "installing: ${pkgs[*]}"
           npm i --prefix "$home" --no-save --ignore-scripts --no-audit --no-fund "${pkgs[@]}"
           engine_root="$home"
-          bin="$home/node_modules/aidemo/bin/aidemo.mjs"
-          if [ ! -f "$bin" ]; then
-            echo "::error::engine install produced no bin at $bin"; exit 1
+          # npm installs the engine under its package name, @tandryukha/aidemo
+          # (the unscoped path covers engine refs from before the rename).
+          bin=""
+          for cand in "$home/node_modules/@tandryukha/aidemo/bin/aidemo.mjs" \
+                      "$home/node_modules/aidemo/bin/aidemo.mjs"; do
+            if [ -f "$cand" ]; then bin="$cand"; break; fi
+          done
+          if [ -z "$bin" ]; then
+            echo "::error::engine install produced no bin at $home/node_modules/@tandryukha/aidemo/bin/aidemo.mjs"; exit 1
           fi
           echo "installed engine -> $bin"
         fi
@@ -197,6 +233,7 @@ runs:
         esac
 
         media=()
+        captions=()
         count=0
         # DEMOS is space/newline separated; unquoted expansion applies globbing.
         for pattern in $DEMOS; do
@@ -210,6 +247,8 @@ runs:
             echo "::endgroup::"
             if [ -f "$dir/output/final-demo.mp4" ]; then media+=("$dir/output/final-demo.mp4"); fi
             if [ -f "$dir/output/final-demo.gif" ]; then media+=("$dir/output/final-demo.gif"); fi
+            if [ -f "$dir/output/final-demo.srt" ]; then captions+=("$dir/output/final-demo.srt"); fi
+            if [ -f "$dir/output/final-demo.vtt" ]; then captions+=("$dir/output/final-demo.vtt"); fi
           done
           if [ "$matched" = "0" ]; then
             echo "::warning::no demo directory matched '$pattern'"
@@ -222,6 +261,9 @@ runs:
         {
           echo "media<<__AIDEMO_EOF__"
           printf '%s\n' "${media[@]:-}"
+          echo "__AIDEMO_EOF__"
+          echo "captions<<__AIDEMO_EOF__"
+          printf '%s\n' "${captions[@]:-}"
           echo "__AIDEMO_EOF__"
         } >> "$GITHUB_OUTPUT"
         echo "rendered $count demo(s)"

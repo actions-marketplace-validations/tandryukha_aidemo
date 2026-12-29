@@ -79,8 +79,9 @@ Prefer a ready-made file? Copy one of the [templates](../examples/workflows/).
 | `openai-api-key` | *(empty)* | Only for `tts: openai`. Pass a secret; never hard-code. |
 | `working-directory` | `.` | Where the demo paths are resolved from. |
 
-Outputs: `media` (newline-separated list of rendered files) and `engine-bin`
-(the CLI entry the action ran).
+Outputs: `media` (newline-separated list of rendered files: mp4/gif),
+`captions` (the `final-demo.srt` / `final-demo.vtt` files compose writes next
+to each video, timed to it) and `engine-bin` (the CLI entry the action ran).
 
 The action loops over every dir in `demos`, so re-rendering a whole onboarding
 library is just `demos: content/onboarding/*` — no per-demo boilerplate.
@@ -89,18 +90,22 @@ library is just `demos: content/onboarding/*` — no per-demo boilerplate.
 
 The Action is **composite** — it runs on your job's runner, which must provide:
 
-- **Node.js 20+** and npm on PATH. `ubuntu-latest` ships this; the templates also
-  run `actions/setup-node` to pin a version.
+- **Node.js 22.12+** and npm on PATH. The Action sets up Node 26 (the active
+  LTS) itself when the runner's Node is older; the templates also run
+  `actions/setup-node` to pin a version.
 - **Google Chrome / Chromium** — the recorder launches Chrome via Playwright's
   `channel: "chrome"` (it does **not** download a Playwright browser).
-  `ubuntu-latest` ships Chrome.
+  `ubuntu-latest` ships Chrome. Runners without Chrome can set
+  `AIDEMO_CHROME_CHANNEL=chromium` after `npx playwright install chromium`, or
+  `AIDEMO_CHROME_EXECUTABLE=/path/to/chrome`.
 - **ffmpeg + ffprobe** on PATH. `ubuntu-latest` does **not** ship ffmpeg, so add
   a step before the Action: `sudo apt-get update && sudo apt-get install -y
   ffmpeg` (every template in `examples/workflows/` does this).
 
 The Action runs `aidemo doctor` as an informational preflight so you can see the
-detected Chrome/ffmpeg/voice-provider in the logs. Self-hosted or minimal runners
-must install Chrome + ffmpeg themselves.
+detected Chrome/ffmpeg/voice-provider in the logs. It also installs Playwright's
+~2 MB ffmpeg helper (the encoder the take is recorded with) before that check.
+Self-hosted or minimal runners must install Chrome + ffmpeg themselves.
 
 ## How local voice resolves in CI (the mechanism)
 
@@ -117,8 +122,11 @@ npm i --prefix "$RUNNER_TEMP/aidemo-engine" --no-save --ignore-scripts \
 `kokoro-js` lands as a **sibling** of the engine in the same `node_modules`, so
 the engine resolves it by normal Node module lookup. `--ignore-scripts` keeps the
 install script-free (the engine drives system Chrome, so Playwright needs no
-browser download; Kokoro still runs). You don't have to think about any of this
-— it's what the Action does for you.
+browser download; Kokoro still runs). The prefix's `package.json` overrides
+`sharp` to `^0.35.5`: kokoro-js's `@huggingface/transformers` 3.x pins sharp
+0.34, whose bundled image libraries carry high-severity advisories (speech never
+uses sharp). You don't have to think about any of this — it's what the Action
+does for you.
 
 ## Caching the model
 

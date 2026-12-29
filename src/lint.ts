@@ -13,6 +13,7 @@
  * be 60 % frozen frame before TTS is paid for.
  */
 
+import { countWords } from "./text.js";
 import { OUTPUT_PRESETS, type Storyboard, type Scene, type Action } from "./types.js";
 import { clampScaleForWidth } from "./zoom.js";
 import { compileUserRegex } from "./safe-regex.js";
@@ -103,10 +104,9 @@ const EASING_MS: Record<string, number> = {
   linear: 700,
 };
 
-export function countWords(text: string): number {
-  const trimmed = text.trim();
-  return trimmed ? trimmed.split(/\s+/).length : 0;
-}
+/** Pacing word count — whitespace words, with Han/kana prose priced per
+ *  character (src/text.ts, issue #96). */
+export { countWords };
 
 /**
  * Predicted recorded ms one action contributes AFTER compose trims idle.
@@ -531,6 +531,27 @@ export function lintStoryboard(
       message: "`attention.clicks` draws click rings only with the compose-time cursor — no `cursor` block, so no rings",
       fix: "add a `cursor: {}` block (the take is then recorded cursor-free and the cursor is overlaid at compose)",
     });
+  }
+  if (sb.captions?.track && sb.captions.style !== "none") {
+    push({
+      severity: "info",
+      code: "caption-track-burned",
+      message:
+        "`captions.track` embeds a soft subtitle track while the captions are also burned in — " +
+        "a viewer who turns the track on sees every caption twice",
+      fix: 'set `captions.style: "none"` for toggleable captions only, or drop `track` to keep just the burned strip',
+    });
+  }
+  for (const scene of sb.scenes) {
+    if (scene.captions?.track != null) {
+      push({
+        severity: "info",
+        code: "caption-track-scene",
+        scene: scene.id,
+        message: "`captions.track` is storyboard-level only — a scene's `captions` just moves the strip",
+        fix: "move `track` to the top-level `captions` block",
+      });
+    }
   }
   if (sb.zoom && sb.zoom.enabled !== false) {
     const capped = clampScaleForWidth(sb.zoom.scale, sb.video.width);

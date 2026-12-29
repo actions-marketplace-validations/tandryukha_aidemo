@@ -11,8 +11,8 @@
 // assembly (NEVER files a real issue — see the feedback block below), and
 // resource reads.
 
-import { Client } from "@modelcontextprotocol/sdk/client/index.js";
-import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
+import { Client } from "@modelcontextprotocol/client";
+import { StdioClientTransport } from "@modelcontextprotocol/client/stdio";
 import { spawn } from "node:child_process";
 import { existsSync } from "node:fs";
 import { resolve, dirname } from "node:path";
@@ -85,6 +85,10 @@ const transport = new StdioClientTransport({
   command: "node",
   args: ["bin/aidemo.mjs", "mcp"],
   cwd: ROOT,
+  // The full environment, as an MCP client like Claude Code passes it. The
+  // SDK's default keeps only HOME/PATH/…, which drops PLAYWRIGHT_BROWSERS_PATH
+  // and proxy/CA settings and fails the probe on machines that rely on them.
+  env: { ...process.env },
   stderr: "inherit",
 });
 const client = new Client({ name: "mcp-smoke", version: "0.0.0" });

@@ -21,11 +21,24 @@ and, **only when `package.json` version changed**, creates the `vX.Y.Z` tag, mov
 `stable` onto it, and publishes a GitHub Release.
 
 ```bash
-npm version patch --no-git-tag-version   # or minor / major — bumps package.json only
-git commit -am "release: vX.Y.Z"
+npm version patch --no-git-tag-version   # or minor / major — package.json + lock
+v=$(node -p "require('./package.json').version")
+sed -i "s/\"version\": \"[^\"]*\"/\"version\": \"$v\"/" plugins/record-demo/.claude-plugin/plugin.json server.json
+git commit -asF - <<MSG
+release: v$v
+
+- feat: what users get, one bullet per change (#issue)
+- fix: …
+MSG
 git push origin main
 # → the `release` workflow cuts the tag + moves stable + creates the Release.
 ```
+
+**The release commit's body is the release notes.** The workflow prepends it
+(trailers like `Signed-off-by:` stripped) to GitHub's generated PR list, so a
+release pushed straight to `main` — with no PRs to list — still says what
+shipped. Write it for users. To re-render an existing release's notes from its tag's
+commit, run **Actions → release → Run workflow** with `notes_tag: vX.Y.Z`.
 
 (`npm version patch` without `--no-git-tag-version` also works — it commits and
 tags locally; `git push origin main --follow-tags` then pushes both, and CI is
@@ -43,7 +56,7 @@ you mean to ship.
 v=vX.Y.Z
 git tag -a "$v" -m "$v" && git push origin "$v"
 git tag -f stable && git push -f origin stable
-gh release create "$v" --generate-notes
+gh release create "$v" --notes "$(git log -1 --format=%b "$v")" --generate-notes
 ```
 
 If the workflow fails on permissions, enable
@@ -70,7 +83,8 @@ AGENTS.md). Verify the tarball anytime with `npm pack --dry-run`.
 2. **First publish, manually** from a clean checkout:
    `npm login` → `npm publish --access public`. Verify:
    `npx -y @tandryukha/aidemo@latest --version` → `0.8.0`, and
-   `npx -y @tandryukha/aidemo@latest guide | head`.
+   `npx -y @tandryukha/aidemo@latest guide | head` (both from outside this
+   checkout).
 3. **Configure OIDC trusted publishing** on npmjs for the package
    (npmjs.com → the package → Settings → Trusted Publishers → GitHub Actions →
    repo `tandryukha/aidemo`, workflow `release.yml`). No token secret needed.
@@ -81,10 +95,23 @@ AGENTS.md). Verify the tarball anytime with `npm pack --dry-run`.
 (with provenance) alongside the tag/release — idempotent (skips a version already
 on npm). The `release.yml` npm step is a no-op while `NPM_PUBLISH` is unset.
 
-**MCP registry** (once npm is live): publish `server.json`
-(`io.github.tandryukha/aidemo`) with the `mcp-publisher` CLI:
-`mcp-publisher login github` → `mcp-publisher publish`. Bump `version` in
-`server.json` on each release you want listed.
+**MCP registry:** `release.yml` publishes `server.json`
+(`io.github.tandryukha/aidemo`) right after npm, with `mcp-publisher login
+github-oidc` (no secret; the namespace matches this repo's owner). It stays
+behind `NPM_PUBLISH`, skips a version already listed, and fails if `server.json`
+doesn't match `package.json`. npm can take minutes to serve a new version (6 min
+for 0.20.3) and the registry answers 400 until it does, so the step polls
+`scripts/wait-for-npm-version.sh` for up to 20 min, then fails with an error. If
+it does, re-run the failed job: the earlier steps skip what's already done. Manual fallback: `mcp-publisher login github` →
+`mcp-publisher publish`. To upgrade `mcp-publisher`, change the version and
+sha256 pinned in the workflow together.
+
+**Checking a published version:** run `npx @tandryukha/aidemo@X.Y.Z` from
+outside this checkout. Inside it, npm treats the checkout as that package when
+the version matches, installs nothing, and runs whatever `aidemo` is on `PATH`:
+a stale global prints its own older version, and with none you get "command not
+found". Consumer projects aren't affected. In the checkout use
+`node bin/aidemo.mjs`.
 
 ## Homebrew tap
 
@@ -105,7 +132,9 @@ gh workflow run bump.yml -R tandryukha/homebrew-aidemo
 ```
 
 **Verify after a release:** `npm view @tandryukha/aidemo version` and
-`grep sha256 -B1 Formula/aidemo.rb` in the tap should both read the new version.
+`grep sha256 -B1 Formula/aidemo.rb` in the tap should both read the new version,
+and `curl -s https://registry.modelcontextprotocol.io/v0.1/servers/io.github.tandryukha%2Faidemo/versions/latest`
+should list it.
 Manual fallback, if the step was skipped:
 
 ```bash

@@ -17,7 +17,20 @@ import { resolve, dirname, basename } from "node:path";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import { platform, release } from "node:os";
-import { ENGINE_ROOT, engineVersion, openAiBaseUrl, ttsProvider } from "./config.js";
+import {
+  ENGINE_ROOT,
+  engineVersion,
+  openAiBaseUrl,
+  ttsProvider,
+  chromeLaunchOptions,
+  type ChromeLaunchTarget,
+} from "./config.js";
+import {
+  describeChromeTarget,
+  probeConfiguredBrowser,
+  recorderAutoInstall,
+  recorderFfmpeg,
+} from "./browser.js";
 import { localTtsStatus } from "./voice-local.js";
 import { Project } from "./project.js";
 import { STARTER_BRIEF, STARTER_STORYBOARD, briefFromInspect, storyboardFromInspect } from "./starter.js";
@@ -266,6 +279,9 @@ export async function scaffoldDemo(
       screenshotPath: project.p("logs", "inspect-init.png"),
     });
     await fs.writeFile(project.p("logs", "inspect-init.json"), JSON.stringify(res, null, 2));
+    if (res.target.status === "blocked") {
+      throw new Error(`Cannot draft from ${opts.fromUrl}: ${res.target.reason}. See logs/inspect-init.json and inspect-init.png.`);
+    }
     await fs.writeFile(project.p("input", "brief.md"), briefFromInspect(name, res));
     await fs.writeFile(project.storyboardPath, storyboardFromInspect(name, res));
     ok(
@@ -366,6 +382,43 @@ async function probeChrome(): Promise<string | null> {
   ];
   for (const p of winPaths) if (p && (await exists(p))) return p;
   return null;
+}
+
+/** Resolve + probe the browser every launch uses (see chromeLaunchOptions). */
+async function probeBrowserTarget(chrome: string | null): Promise<DoctorReport["browser"]> {
+  let target: ChromeLaunchTarget;
+  try {
+    target = chromeLaunchOptions();
+  } catch (err) {
+    return {
+      source: "channel",
+      channel: process.env.AIDEMO_CHROME_CHANNEL,
+      description: `channel ${process.env.AIDEMO_CHROME_CHANNEL} (AIDEMO_CHROME_CHANNEL)`,
+      found: false,
+      error: (err as Error).message,
+    };
+  }
+  const description = describeChromeTarget(target);
+  const isDefault = "channel" in target && !process.env.AIDEMO_CHROME_CHANNEL?.trim();
+  if (isDefault) {
+    // Unchanged default: system Chrome, detected without launching it.
+    return {
+      source: "default",
+      channel: "chrome",
+      description,
+      found: Boolean(chrome),
+      ...(chrome ? { version: chrome } : { error: "Google Chrome not found" }),
+    };
+  }
+  const probe = await probeConfiguredBrowser();
+  return {
+    ...("executablePath" in target
+      ? { source: "executable" as const, executablePath: target.executablePath }
+      : { source: "channel" as const, channel: target.channel }),
+    description,
+    found: "version" in probe,
+    ...("version" in probe ? { version: probe.version } : { error: probe.error }),
+  };
 }
 
 /** Tail the most recent logs/*.log under a demo dir (best-effort). */
@@ -576,7 +629,24 @@ export interface DoctorReport {
   engineVersion: string;
   node: string;
   ffmpeg: string | null;
+  /** System Google Chrome (version or path) — what the default channel launches. */
   chrome: string | null;
+  /**
+   * The browser every launch will actually use (issue #80):
+   * AIDEMO_CHROME_EXECUTABLE > AIDEMO_CHROME_CHANNEL > default channel chrome.
+   */
+  browser: {
+    source: "default" | "channel" | "executable";
+    channel?: string;
+    executablePath?: string;
+    /** e.g. "channel chromium (AIDEMO_CHROME_CHANNEL)". */
+    description: string;
+    found: boolean;
+    /** Version / path when found. */
+    version?: string;
+    /** Actionable reason when not found (or the env var is invalid). */
+    error?: string;
+  };
   gh: string | null;
   endpoint: { url: string; custom: boolean; warning?: string };
   apiKey: "set" | "not-required" | "missing";
@@ -594,6 +664,19 @@ export interface DoctorReport {
     };
   };
   playwright: boolean;
+  /**
+   * Playwright's ffmpeg helper for THIS engine's Playwright — the encoder the
+   * built-in capture records every take with (see recorderFfmpeg). Missing is
+   * only fatal with `autoInstall` off: the first take installs it otherwise.
+   * null when its location can't be determined.
+   */
+  recorderFfmpeg: {
+    found: boolean;
+    path: string;
+    revision: string;
+    install: string;
+    autoInstall: boolean;
+  } | null;
   skill: {
     target: string;
     installed: { version: string; stableAvailable: string | null } | null;
@@ -601,6 +684,13 @@ export interface DoctorReport {
   /** Everything the pipeline needs (gh is feedback-only, doesn't gate). */
   ok: boolean;
 }
+
+/** Oldest supported Node (bin/aidemo.mjs fails fast below it; package.json "engines"). */
+const MIN_NODE: [number, number] = [22, 12];
+export const nodeSupported = (version: string): boolean => {
+  const [major, minor] = version.replace(/^v/, "").split(".").map(Number);
+  return major > MIN_NODE[0] || (major === MIN_NODE[0] && minor >= MIN_NODE[1]);
+};
 
 /** Build the structured preflight report (used by CLI doctor + MCP doctor). */
 export async function doctorReport(dir: string | undefined): Promise<DoctorReport> {
@@ -627,11 +717,15 @@ export async function doctorReport(dir: string | undefined): Promise<DoctorRepor
   const manifest = await readManifest(target);
   const latest = engineVersion();
   const localTts = ttsProvider() === "local" ? await localTtsStatus() : null;
+  const chrome = await probeChrome();
+  const browser = await probeBrowserTarget(chrome);
+  const helper = recorderFfmpeg();
   const report: DoctorReport = {
     engineVersion: latest,
     node: process.version,
     ffmpeg: await probeCmd("ffmpeg", ["-version"]),
-    chrome: await probeChrome(),
+    chrome,
+    browser,
     gh: await probeCmd("gh", ["--version"]),
     endpoint: {
       url: base ?? "https://api.openai.com/v1",
@@ -657,6 +751,15 @@ export async function doctorReport(dir: string | undefined): Promise<DoctorRepor
         : {}),
     },
     playwright: playwrightOk,
+    recorderFfmpeg: helper
+      ? {
+          found: await exists(helper.path),
+          path: helper.path,
+          revision: helper.revision,
+          install: helper.install,
+          autoInstall: recorderAutoInstall(),
+        }
+      : null,
     skill: {
       target,
       installed: manifest
@@ -670,9 +773,11 @@ export async function doctorReport(dir: string | undefined): Promise<DoctorRepor
     ok: false,
   };
   report.ok = Boolean(
-    report.ffmpeg &&
-      report.chrome &&
+    nodeSupported(report.node) &&
+      report.ffmpeg &&
+      report.browser.found &&
       report.playwright &&
+      (report.recorderFfmpeg ? report.recorderFfmpeg.found || report.recorderFfmpeg.autoInstall : true) &&
       // Local TTS needs no key: voice is in-process, captions auto-fall-back
       // to the offline derivation in `render`.
       (report.apiKey !== "missing" || report.tts.provider === "local") &&
@@ -690,9 +795,17 @@ export async function doctor(dir: string | undefined): Promise<void> {
   const line = (label: string, val: string | null) =>
     val ? ok(`${label}: ${val}`) : fail(`${label}: NOT FOUND`);
 
-  line("node", r.node);
+  if (nodeSupported(r.node)) ok(`node: ${r.node}`);
+  else fail(`node: ${r.node} — aidemo needs Node ${MIN_NODE.join(".")}+ (Node 20 is end-of-life)`);
   line("ffmpeg", r.ffmpeg);
-  line("chrome", r.chrome);
+  if (r.browser.source === "default") {
+    line("chrome", r.chrome);
+    ok(`browser: ${r.browser.description}`);
+  } else {
+    if (r.browser.found) ok(`browser: ${r.browser.description} — ${r.browser.version}`);
+    else fail(`browser: ${r.browser.description} — ${r.browser.error ?? "NOT FOUND"}`);
+    log(`system chrome (unused): ${r.chrome ?? "not found"}`);
+  }
   line("gh (feedback)", r.gh);
   ok(
     `voice/captions endpoint: ${r.endpoint.custom ? `${r.endpoint.url} (custom)` : "api.openai.com (default)"}`
@@ -731,6 +844,20 @@ export async function doctor(dir: string | undefined): Promise<void> {
   );
   if (r.playwright) ok(`playwright: resolvable`);
   else fail(`playwright: not installed`);
+  const helper = r.recorderFfmpeg;
+  if (helper?.found) {
+    ok(`playwright ffmpeg helper: revision ${helper.revision} (records the take)`);
+  } else if (helper?.autoInstall) {
+    log(
+      `playwright ffmpeg helper: revision ${helper.revision} not installed yet — the first ` +
+        `take installs it (~2 MB from Playwright's CDN); or now: ${helper.install}`
+    );
+  } else if (helper) {
+    fail(
+      `playwright ffmpeg helper: revision ${helper.revision} NOT FOUND at ${helper.path} and ` +
+        `AIDEMO_NO_AUTO_INSTALL is set — every take fails without it: ${helper.install}`
+    );
+  }
 
   if (r.skill.installed) {
     ok(

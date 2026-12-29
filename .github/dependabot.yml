@@ -6,8 +6,18 @@ updates:
     schedule:
       interval: weekly
     ignore:
-      # Majors (zod 4, openai 6, commander 15, ...) are deliberate migrations,
+      # Majors (commander 15, ...) are deliberate migrations,
       # not auto-bumps — typecheck alone can't validate runtime behavior.
+      - dependency-name: "*"
+        update-types: ["version-update:semver-major"]
+
+  # demo-render's local-voice install (kokoro-js, pinned by this lockfile;
+  # sharp is overridden past its advisories in package.json there).
+  - package-ecosystem: npm
+    directory: "/.github/local-voice"
+    schedule:
+      interval: weekly
+    ignore:
       - dependency-name: "*"
         update-types: ["version-update:semver-major"]
 

@@ -1,11 +1,14 @@
 {
   "name": "@tandryukha/aidemo",
-  "version": "0.15.0",
+  "version": "0.20.6",
   "license": "MIT",
   "description": "AI Demo Engine — turn a storyboard into a narrated, captioned product demo video",
   "type": "module",
   "bin": {
     "aidemo": "bin/aidemo.mjs"
+  },
+  "engines": {
+    "node": ">=22.12"
   },
   "publishConfig": {
     "access": "public"
@@ -28,21 +31,30 @@
     "build": "tsc --noEmit",
     "serve-example": "node examples/local-demo/serve.mjs",
     "mcp-smoke": "node test/mcp-smoke.mjs",
+    "test": "tsx --test test/issue-64.mjs test/issue-89.mjs test/issue-93.mjs test/issue-94.mjs test/issue-95.mjs test/issue-96.mjs test/store-media.mjs test/runtime-setup.mjs test/mcp-schemas.mjs test/mcp-stdio.mjs test/release-wait.mjs",
+    "test:blank-open": "tsx --test test/blank-open.mjs",
+    "test:lead-in": "tsx --test test/lead-in.mjs",
+    "mcp-env-test": "node test/mcp-env.mjs",
     "guard-openai-key": "tsx scripts/guard-openai-key.ts",
     "sync:plugin-skill": "cp .claude/skills/record-demo/SKILL.md plugins/record-demo/skills/record-demo/SKILL.md",
-    "check:plugin-skill": "diff -q .claude/skills/record-demo/SKILL.md plugins/record-demo/skills/record-demo/SKILL.md"
+    "check:plugin-skill": "diff -q .claude/skills/record-demo/SKILL.md plugins/record-demo/skills/record-demo/SKILL.md",
+    "test:store": "tsx --test test/store-render.mjs"
   },
   "dependencies": {
-    "@modelcontextprotocol/sdk": "1.30.0",
-    "commander": "^12.1.0",
-    "openai": "^4.67.0",
-    "playwright": "^1.48.0",
-    "tsx": "^4.23.1",
-    "zod": "^3.23.8",
-    "zod-to-json-schema": "3.25.2"
+    "@modelcontextprotocol/server": "2.4.0",
+    "commander": "^15.0.0",
+    "openai": "^7.47.0",
+    "playwright": "^1.64.1",
+    "re2js": "2.9.1",
+    "tsx": "^4.23.15",
+    "zod": "^4.6.7"
   },
   "devDependencies": {
-    "@types/node": "^22.20.1",
-    "typescript": "^5.6.0"
+    "@modelcontextprotocol/client": "2.4.0",
+    "@types/node": "^26.6.6",
+    "typescript": "^7.0.2"
+  },
+  "overrides": {
+    "sharp": "^0.35.5"
   }
 }

@@ -6,13 +6,18 @@ always matches the engine that will render:
 
 - **MCP** (preferred for agents): call the `get_authoring_guide` tool on the
   `aidemo` MCP server — it returns this document (pass `topic` — `core`,
-  `schema`, `attention`, `polish`, `chatgpt-apps`, `debug`… — for one slice).
+  `schema`, `attention`, `polish`, `chatgpt-apps`, `store`, `debug`… — for one slice).
 - **CLI**: `aidemo guide` prints it (`--topic core` / `--list` for a slice).
 
 You are the **demo director**: turn a feature + loose directions into a
 polished 30–60s narrated, captioned browser-demo MP4. You author the
 **storyboard** (script + per-scene voice/music plan + declarative browser
 action-spec); the engine does the mechanical steps deterministically.
+
+**Native apps and store media** (iOS Simulator / Android emulator capture
+driven by Maestro, App Store App Previews, Google Play promo videos, store
+screenshot sets) have their own pipeline and project file — see
+"Native capture & store media" (`--topic store`).
 
 ## Interfaces: MCP tools ↔ CLI commands
 
@@ -70,6 +75,12 @@ scan inside them). Use it instead of reading source or guessing: copy the
 first selector of the element you mean. It writes `logs/inspect-<ts>.json`
 and a screenshot next to it. Elements below the fold are listed too (marked
 `↓` on the CLI); a `scrollTo` on them works as usual.
+The result includes `target.status` (`available` or `blocked`). Common
+security-verification and login pages return `blocked` with a reason: their
+selectors describe the interstitial, not the requested product. Inspection
+still writes its JSON and screenshot for diagnosis; `init --from-url` stops
+instead of drafting scenes from a blocked page. Open the page with an
+authenticated profile or use supported setup seeding, then inspect again.
 
 `inspect` runs the storyboard's **`setup`** block by default — preflight hook,
 `storageState`, cookies — so a gated app scans as the logged-in user instead of
@@ -98,7 +109,8 @@ so the forecast is in the log next to the take. The same numbers come back
 `storyboard.json` → **voice** (TTS per scene) → **record** (drives Chrome,
 injected animated cursor, video + timeline) → **captions** (Whisper word
 timing) → **compose** (trim idle "thinking" spans, sync each scene's video to
-its narration length, overlay captions, mux audio) → `output/final-demo.mp4`.
+its narration length, overlay captions, mux audio) → `output/final-demo.mp4`,
+with `final-demo.srt`/`.vtt` captions beside it, timed to the video.
 
 No LLM runs during capture — the recording is a deterministic replay of your
 fixed action-spec. Voice and captions call an OpenAI-compatible endpoint
@@ -159,6 +171,9 @@ network.
   the storyboard declares `targetLengthSeconds`, `voice` compares the real
   narration length against it and warns with a per-scene words/sec table when
   it's over budget.
+  Chinese and Japanese have no spaces between words, so `lint` and `voice`
+  count two Han/kana characters as one word (English labels inside the prose
+  still count one each): plan at ≈4-5 characters/sec for Mandarin.
 - **Match narration to the action.** The engine time-stretches each scene's
   video to its narration and freeze-holds a static page for any remainder — so
   a scene that's mostly a pause should have shorter narration, and a busy scene
@@ -231,6 +246,10 @@ Whisper reliably mis-hears (`["fitness.ee", "aidemo", "MaxFit"]`). They are
 sent at the *front* of the STT prompt — Whisper only biases on roughly its
 first 224 tokens, so a term buried in a long script never reaches it. Cheaper
 than `captions --offline`, which fixes spelling but gives up real word timing.
+A multi-word term is also kept on one caption cue — a break never falls
+between "Messaging" and "API". Chinese/Japanese captions (offline or STT)
+are split into dictionary words, break at 。，、 like English breaks at
+punctuation, and are joined without spaces between Han/kana characters.
 
 Cinematic keys (all opt-in; omit for the plain look):
 - `zoom: {scale?=1.55, easeMs?=600, holdMs?=1700}` — **auto-zoom on focus**:
@@ -279,10 +298,11 @@ Cinematic keys (all opt-in; omit for the plain look):
   (per-action `keystrokes` overrides). See *Attention*.
 - `captions: {position?="bottom"|"top", style?="pill"|"bar"|"none", font?,
   size?, color?, background?, maxWords?, maxCueMs?, minCueMs?, maxLines?,
-  maxCharsPerLine?}` — caption strip placement and look; scenes may
-  override `position` with their own `captions`. Compose also auto-flips a cue
-  to the top while an overlay occupies the bottom band. See *Attention* and
-  *Produced look*.
+  maxCharsPerLine?, track?=false}` — caption strip placement and look; scenes
+  may override `position` with their own `captions`. Compose also auto-flips a
+  cue to the top while an overlay occupies the bottom band. `track: true`
+  (top level only) also embeds the captions as a soft subtitle track. See
+  *Attention* and *Produced look*.
 - `redact: [{selector, frame?, blur?}]` — **blur regions at compose time**
   (prices, emails, tokens); scenes may add their own `redact`. See *Attention*.
 - `hide: [selector, …]` — hide elements at **record** time (teasers, cookie
@@ -577,10 +597,27 @@ shadowed window on a styled canvas, with captions in the padding band below.
 
 **Caption styles** (`captions`, top level): `style` is `"pill"` (default —
 centered rounded box), `"bar"` (full-width band flush with the frame edge; the
-usual choice under a `frame`), or `"none"` (no captions burned — the
-SRT/VTT files are still written, for players and platforms that render their
-own). `font`, `size` (default 30, logical px), `color`, `background` (any
-CSS) restyle the strip; `position` still flips per scene / automatically.
+usual choice under a `frame`), or `"none"` (no captions burned — use the
+sidecar files or the subtitle track below instead). `font`, `size` (default
+30, logical px), `color`, `background` (any CSS) restyle the strip;
+`position` still flips per scene / automatically.
+
+**Caption files and subtitle track.** Every compose writes
+`output/final-demo.srt` and `output/final-demo.vtt` (`final-demo.<lang>.*`
+for language renders) beside the video, **timed to the final video**: every
+cue is shifted by the intro card's length, exactly like the burned strip and
+the narration. That's what a player or host (YouTube, Loom, Confluence, an
+LMS) wants when it loads captions by file name. `generated/captions.*` stay
+narration-relative (t=0 is the first narrated word) for the engine's own
+use, so don't ship those next to a video that has an intro card. With
+`captions.track: true` compose also muxes the same cues into the MP4 as a
+`mov_text` subtitle track, tagged with the narration language (`--lang`, else
+the storyboard's `language`, else English) and **off until the viewer turns
+it on**. Re-composing replaces the track rather than adding another. For
+captions a viewer can toggle instead of burned ones, combine
+`style: "none"` with `track: true`; with burned captions as well, a viewer
+who turns the track on sees them twice (lint note `caption-track-burned`).
+`report.json` → `captions.srt` / `.vtt` / `.track` record what was written.
 
 **Output presets** (`output.preset`) fill `width`/`height`/`fit` when you
 don't set them explicitly: `youtube` 1920×1080, `short` 1080×1920,
@@ -600,7 +637,8 @@ artifacts in `output/walkthrough/`: `index.html` (one card per scene with
 its payoff frame, title, narration and a jump-to-time button over the video;
 ← / → keys step through, Enter plays from a step), `guide.md` (the same as a
 README/SOP section: heading + frame + narration per scene), `scene-NN-<id>.png`
-frames, the SRT/VTT captions, and `walkthrough.json`. Frames come from the
+frames, the SRT/VTT captions (timed to the video, like the sidecars; the
+page's player offers them as a captions track), and `walkthrough.json`. Frames come from the
 **final** video, so they carry zoom, cursor, overlays and the frame. Scene
 `title`s name the steps (falling back to ids).
 
@@ -613,11 +651,20 @@ millisecond instead, when you want a specific moment.
 
 **Blank opening** (`output.trimLeadingBlank: true`): a take that starts on a
 page still painting opens on white/blank frames. With this on, compose trims
-the flat lead of the first scene (capped by `output.blankOpenCapMs`, default
-1200) and re-aligns the scene's cursor, zoom and anchors to the trim. Compose
-always *measures* the opening either way and reports it as `blankOpenMs` plus
-a `blank-open` warning past ~400 ms; `aidemo lint` forecasts the same pitfall
+the blank lead of the first scene down to `output.blankOpenCapMs` (default
+100 ms kept) and re-aligns the scene's cursor, zoom and anchors to the trim.
+Compose always *measures* the opening either way — on the page footage,
+before captions and overlays — and reports it as `blankOpenMs` plus a
+`blank-open` warning past ~250 ms; `aidemo lint` forecasts the same pitfall
 from a first scene that opens with a `goto` and no wait.
+
+"Blank" means *empty*, not *static*: one colour covering the frame **and** no
+text or outlines beyond a cursor-sized mark. A white pre-paint or a solid
+splash (any colour, black included) is blank; a motionless page that shows
+something — a dark terminal with a prompt line, a login box on a big solid
+background — is content, so it is never trimmed or warned about. The same
+test guards the freeze-hold tail trim (`blank-tail`). A frame showing only a
+cursor, a lone `$` or a small spinner still reads as blank.
 
 ## Capture resolution (`video.deviceScaleFactor`)
 
@@ -763,7 +810,7 @@ for UI that re-renders under the cursor) and `anchor?` (land this action on a
   out of the way before a reveal, or point at what the narration names.
 - `{op:"assert", target?, textMatches?, url?, timeoutMs?=5000}` — **prove the
   payoff happened**: polls until `target` is visible (and its text matches
-  `textMatches`, JS regex, no inline flags — use `[Cc]onfirmed`) and/or the
+  `textMatches`, RE2-compatible regex, no inline flags — use `[Cc]onfirmed`) and/or the
   page URL matches `url`; otherwise **fails the take with a named error**
   (`assert failed after 5000ms: text "…" does not match /…/`). Put one after
   the moment the demo exists to show (order confirmed, item added) so a
@@ -1129,6 +1176,50 @@ renders relative to its own dir, keep any local asset paths (e.g. a music
 
 ## Verify before declaring done
 
+### Watch it as a viewer first (every demo, GIF and store video)
+
+`report.json`, `qa` and the store validators prove the file is *valid*. None
+of them prove a stranger can *follow* it. Before you call anything done, watch
+it as the person it is for: a viewer who has never seen the app, on a phone,
+with sound off, deciding in the first 3 seconds whether to keep watching.
+Play it at 1x end to end (not just a contact sheet), then answer each line.
+A "no" anywhere means the cut is not done:
+
+1. **One idea per scene, enough time per idea.** Count the scenes against the
+   runtime. Under ~4 s per captioned scene is a slideshow, not a demo. When it
+   does not fit, **drop a scene** (screenshots can carry the rest). Never speed
+   up the video to make it fit.
+2. **Every result is readable.** The number, the logged card, the confirmation:
+   it stands still long enough to read it out loud (≥ 1.5 s, more for a
+   number the viewer must compare).
+3. **Every caption is readable before the scene ends.** Roughly 1.2 s to find
+   the text and 0.3 s per word. A caption gone before it is read is noise.
+4. **Nothing flashes.** The moment the scene is *about* (the camera seeing the
+   meal, the scan landing, the tap) is on screen long enough to register:
+   watch for meaningful stills that freeze detection squeezed into a flash.
+5. **Motion stays human.** Sped-up typing, spinners and scrolls are fine up to
+   ~2–3x. Past that, screens jump-cut and the viewer loses the thread.
+6. **Captions never sit on the app's own text.** If a caption overlaps a
+   header, a title or a number, move it to its own band.
+7. **The first 3 seconds sell it alone.** Muted autoplay and search results
+   show only the opening. The first frame needs a caption plus a recognisable
+   result, not an empty screen or a loading state.
+8. **Look at it on the target size.** Make a phone-width frame sheet
+   (`aidemo frames --sheet`) and check every caption and number is legible there.
+
+Write down what you watched and the answer to each line in your report.
+Someone else's "it's too fast" is a check you skipped.
+
+The store edit enforces the mechanical half of this list by default:
+- `minHoldMs` 1500 makes every hold last at least that long;
+- `maxRate` 3 caps ramps and duration fitting;
+- `stillKeepMs` is 500;
+- captioned scenes get a reading-time floor;
+- in auto layout, captions never go over the app.
+
+The judgement half (one idea per scene, the first 3 seconds, which moment
+matters) is yours.
+
 **A selector that matched nothing** fails the take with drift suggestions:
 the failure log (and `logs/fail-<scene>-<n>.json`, `driftCandidates`) lists
 the interactive elements that most resemble what the selector asked for —
@@ -1147,7 +1238,11 @@ off), focus events kept vs dropped, and `warnings[]` —
 the narration even at the x1.6 ceiling and were cut), `blank-tail`,
 `stale-captions`, `focus-dropped`, `cursor-missing`, `anchor-unreachable`
 (an anchored action could not reach its word within the retime limits; the
-scene's `anchors[]` shows `targetMs` / `landedMs` / `offMs`). A held scene
+scene's `anchors[]` shows `targetMs` / `landedMs` / `offMs`),
+`caption-track-empty` (`captions.track` with no caption cues: run `captions`
+first) and `caption-track-failed` (the ffmpeg build could not mux the
+subtitle track; the video ships without it and the sidecars still carry the
+captions). A held scene
 is a storyboard problem, not a compose problem: give it on-screen beats or
 shorten its narration, then re-run `voice` + `compose`.
 
@@ -1211,9 +1306,74 @@ CLI. If nothing came up, skip this.
   composed video) to see the whole thing.
 - `AIDEMO_KEEP_TMP=1` preserves `.compose-tmp/` intermediates when debugging
   compose.
-- `doctor` checks Node, ffmpeg, Chrome, the TTS/STT endpoint (and flags
-  LLM-only servers like Ollama, which have no audio endpoints — point
-  `OPENAI_BASE_URL` at a speech server such as speaches instead).
+- Browser: every launch uses system Chrome unless `AIDEMO_CHROME_EXECUTABLE`
+  (explicit binary) or `AIDEMO_CHROME_CHANNEL` (`chromium` — Chrome for
+  Testing, after `npx playwright install chromium` — `chrome-beta`, `msedge`,
+  …) is set; the executable wins. Use `chromium` when a managed Chrome closes
+  the automated session after a few seconds ("Target page, context or browser
+  has been closed").
+- `doctor` checks Node (22+), ffmpeg, the browser in use, Playwright's ffmpeg
+  helper, the TTS/STT endpoint (and flags LLM-only servers like Ollama, which
+  have no audio endpoints — point `OPENAI_BASE_URL` at a speech server such as
+  speaches instead).
+- The first take installs Playwright's ~2 MB ffmpeg helper (it encodes the
+  recording; once per Playwright version) and logs `installing Playwright's
+  ffmpeg helper`. If that download is blocked, the error names the manual
+  command; `AIDEMO_NO_AUTO_INSTALL=1` turns the download off.
+
+## Troubleshooting: keep going, then report it
+
+Hit a blocker? Work around it locally first, then file it — the engine is
+built so neither has to wait for the other. A failed CLI command prints both
+pointers; a failed MCP job carries them in `feedbackHint`.
+
+**1. Re-run just the broken stage.** Every stage is idempotent and cached, so a
+retry costs only the part that failed:
+
+| Symptom | Escape hatch |
+|---|---|
+| Stale or wrong narration (voice changed, cache reused audio it shouldn't) | `aidemo voice <dir> --force` (all scenes) or `--scene <id>` (one); `render --force-voice` |
+| One scene's take broke late in a long flow | `aidemo record <dir> --from-scene <id>` — reuses earlier scenes, records from `<id>` |
+| A flaky optional step stalls the take | mark that action `"optional": true` (skipped and logged instead of failing) |
+| Selector drifted | `aidemo inspect <url> --dir <dir>`; the failed take's `logs/drift-*.json` ranks replacements |
+| Captions STT fails / no key / wrong endpoint | `aidemo captions <dir> --offline` (script-timed, no network) |
+| Compose looks wrong but the take is fine | fix the storyboard's polish fields and `aidemo compose <dir>` — never a re-record |
+| Managed Chrome closes the automated session | `AIDEMO_CHROME_CHANNEL=chromium` (or `AIDEMO_CHROME_EXECUTABLE=<path>`) |
+| Playwright's ffmpeg helper download blocked | `AIDEMO_NO_AUTO_INSTALL=1` + the manual command the error prints |
+| TTS endpoint down / no key | `AIDEMO_TTS_PROVIDER=local` (`npm install kokoro-js`), or `OPENAI_BASE_URL` → a local speech server |
+
+**2. Pin the engine.** A regression in the moving `stable` tag? Run the
+previous release instead: `npx -y github:tandryukha/aidemo#v0.20.0 <cmd>` (any
+`vX.Y.Z` tag; `--prefer-online` if npm serves a cached copy). For the MCP
+server, put the same spec in your `.mcp.json` `args` in place of `#stable`.
+
+**3. Run a patched engine.** When the fix is a few lines, apply it yourself
+and keep working while the upstream PR is in review:
+
+```bash
+git clone https://github.com/tandryukha/aidemo && cd aidemo && npm ci
+# edit src/…, then use the checkout directly:
+node /path/to/aidemo/bin/aidemo.mjs render /path/to/demos/<name>
+```
+
+For the MCP server: `"command": "node", "args": ["/path/to/aidemo/bin/aidemo.mjs", "mcp"]`.
+Or push the patch to a fork and use `npx -y github:<you>/aidemo#<branch>` — no
+local checkout needed on other machines or in CI (`uses: <you>/aidemo@<branch>`).
+
+**4. Report it** (takes a minute, attaches the context for you):
+
+```bash
+aidemo feedback demos/<name> --title "voice cache reused audio after switching endpoints" \
+  --body "Expected … got … Workaround: voice --force"
+```
+
+The MCP `feedback` tool does the same. Both attach engine version, OS, Node,
+ffmpeg and the latest log tail; `--dry-run` previews, `--web` opens a prefilled
+page instead of filing, and without `gh` the issue is saved to
+`docs/feedback-<date>.md` with a prefilled github.com link. Say which
+workaround unblocked you — it is the fastest path to a fix, and to a pull
+request if you already have one. Set `AIDEMO_NO_HINTS=1` to silence the
+failure footer in CI logs.
 
 ## Import from Playwright (trace or test file)
 
@@ -1319,6 +1479,15 @@ all) using each scene's measured duration from `voice.json`; only the timing
 measured speech rhythm). `captions` logs a one-line reminder of this whenever
 the resolved language isn't English.
 
+The STT caption step compares each scene's recognized words with its known
+script and warns when at least 20% differ. Review those captions before
+publishing. `aidemo captions <dir> --align-script` uses the script's spelling
+and punctuation while retaining the measured STT word times; words missing
+from the transcript are placed between their nearest timed neighbours. This
+is useful for misheard names and inflected words. If the spoken narration
+actually differs from the script, correct the script or use the original STT
+captions instead.
+
 **Cue segmentation.** Cues are broken at sentence ends first, then at clause
 punctuation, then before a conjunction, and only then on length — so a cue
 stops reading like it was cut mid-thought ("we open the" / "settings panel").
@@ -1390,6 +1559,10 @@ translation is allowed.
 | Captions | `generated/captions.{srt,vtt,cues.json}` | `generated/captions.de.{srt,vtt,cues.json}` |
 | Final video | `output/final-demo.mp4` | `output/final-demo.de.mp4` |
 
+Each scene in `voice.json` records the `provider` and `voice` that spoke it,
+after provider defaults, so a take's manifest shows how it was voiced. Manifests
+from older engines lack both until the scene is re-voiced or reused.
+
 The **shared** take — `recordings/raw.*`, `generated/timeline.json`,
 `generated/storyboard.json` — is not namespaced (that's what one recording feeds
 every language). Running without `--lang` is byte-for-byte the old behavior.
@@ -1412,3 +1585,203 @@ would be read by an English voice and mispronounced — `voice` warns when you d
 this. For genuine non-English speech, render that language with
 `AIDEMO_TTS_PROVIDER=elevenlabs` (multilingual) or OpenAI TTS. Set the storyboard
 `voice.voiceId` (globally, or per scene) if a language wants a different voice.
+
+## Native capture & store media (iOS Simulator, Android emulator, App Store, Google Play)
+
+Everything above records a **web page in Chrome**. For a **native app** — an
+App Store App Preview, a Google Play promo video, a store screenshot set — the
+engine has a second, browser-free pipeline with its own project file,
+`<dir>/generated/store.json`:
+
+```
+store.json ─▶ native-record ─▶ store-video ──────▶ output/store/<preset>[.<lang>].mp4 (+ .poster.png, .report.json)
+   (Maestro flows,  (one clip per scene,   (ramps, captions,
+    captions, shots)  command marks)        end card, spec check)
+              └─────────────────▶ store-screenshots ─▶ output/store/screenshots/<preset>[.<lang>]/NN-<id>.png
+```
+
+| Operation | MCP tool | CLI |
+|---|---|---|
+| Check store.json (schema + files, no device) | `store_check` | `aidemo store-check <dir>` (`--json`) |
+| Record the scenes on a device | `native_record` (job) | `aidemo native-record <dir> [--only a,b] [--device <id>] [--boot]` |
+| Edit + encode the store videos | `store_video` (job) | `aidemo store-video <dir> [--preset …] [--lang ru]` |
+| Screenshot set + Play feature graphic | `store_screenshots` (job) | `aidemo store-screenshots <dir> [--preset …] [--lang ru]` |
+| All three | — | `aidemo store <dir> [--no-record] [--lang ru]` |
+| Check any file against a store spec | `store_validate` | `aidemo store-validate <file> --preset <id>` (`--json`) |
+
+**Prerequisites.** ffmpeg + Chrome (as always), plus for recording: Xcode's
+`xcrun simctl` (iOS) or the Android SDK's `adb` (+ `emulator` for `--boot`;
+found on PATH or under `$ANDROID_HOME`), and **[Maestro](https://maestro.mobile.dev)**
+for `flow` scenes. `store-video` / `store-screenshots` need no device.
+
+**Same principles as the web pipeline.** No LLM drives a take: a scene is a
+**fixed Maestro flow** (or a fixed list of simctl/adb `steps`), so a re-record
+replays it. Polish is edit-time: changing a caption, ramp, hold or preset is a
+`store-video` re-run, never a re-record.
+
+### The device
+
+```json
+"device": { "platform": "ios", "id": "iPhone 17 Pro Max", "appId": "com.example.app",
+            "cleanStatusBar": true, "appearance": "light" }
+```
+
+- `platform` `ios` | `android`. `id` is a simulator UDID or name / an adb
+  serial or AVD name; omit it to use **the one booted device** (with several
+  booted, the run stops and lists them — name one).
+- The engine **never boots a device unless you pass `--boot`**, and then shuts
+  down only what it booted. Prefer recording on a device that is already up.
+- `cleanStatusBar` (default true): 9:41, full battery and bars for the take
+  (`simctl status_bar` / Android demo mode), restored afterwards.
+- Record on the device size the store wants: an **iPhone 6.9"** simulator
+  (1320×2868) for the App Preview and iOS screenshots; a 1080-px-wide phone AVD
+  for Play.
+
+### Scenes
+
+```json
+{ "id": "voice", "setup": "flows/reset.yaml", "flow": "flows/voice.yaml",
+  "caption": "Say it. *It's logged.*", "localized": { "ru": { "caption": "Скажите — и готово." } },
+  "ramps": [{ "label": "typing", "rate": 6 }, { "command": "waitForAnimationToEnd" }],
+  "holds": [{ "label": "receipt", "afterMs": 1200 }],
+  "tailHoldMs": 600, "still": "01-voice" }
+```
+
+- Exactly one source: `flow` (Maestro YAML, run **while** recording), `steps`
+  (`tap`, `swipe`, `text`, `wait`, `openUrl`, `launch`, `terminate` — iOS
+  tap/swipe/text need `idb`; prefer a flow), or `clip` (an existing mp4/mov —
+  edit-only, no device).
+- `setup` runs **before** the recorder starts (state prep is never filmed);
+  the project-level `setup` runs once before the first scene. `env` (project and
+  per scene) is passed to Maestro as `-e KEY=VALUE`.
+- **One clip per scene** (`recordings/native/<id>.mp4`), so `--only voice`
+  re-records just that scene. Make each scene self-contained with its `setup`.
+- `still` saves a full-resolution device screenshot after the flow
+  (`recordings/native/stills/<name>.png`) — the best source for screenshots.
+- `inVideo: false` makes a **screenshot-only scene**: it is recorded (for its
+  `still` or a `fromScene` frame) but left out of `store-video`, so the
+  screenshot set can show screens the 15–30 s video has no time for.
+- **Marks.** Maestro's per-command start/duration (its debug output) is put on
+  the clip's clock in `generated/native-timeline.json`. Give a flow step a
+  `label:` and the edit can address it:
+
+  ```yaml
+  - inputText:
+      text: "two eggs on toast and a flat white"
+      label: typing
+  - assertVisible:
+      id: "receipt"
+      label: receipt
+  ```
+
+  `ramps`/`holds` take `label` (exact), `command` (a Maestro command type,
+  every match) or explicit clip ms `fromMs`/`toMs`. A label that matches nothing
+  fails the edit and lists the labels that were recorded.
+- The clip is trimmed to the flow's own commands (Maestro's JVM/driver
+  start-up and exit are cut) unless you set `trim: {startMs, endMs}`.
+
+### The edit (`store-video`)
+
+Store autoplay is **muted**, and search shows only the first seconds — so:
+
+1. **No still frame longer than `video.maxStillMs` (default 700 ms) unless it
+   is a hold.** Every motionless stretch past that (freezedetect on the clip) is
+   ramped down to `stillKeepMs` (default 500 ms; 0 cuts it). Your `ramps` speed
+   up known dead time that *moves* — typing, a spinner, a long scroll (default
+   rate `video.rampRate` 2.5, capped at `video.maxRate` 3). A still that *is*
+   the point (a camera lens on the meal, a scan landing) is not dead time:
+   give it a hold, or freeze detection will squeeze it into a flash. `holds`, `tailHoldMs` and the end card are the only
+   places a frame may stand still. Two motionless stretches split by a
+   one-frame blip are merged only when both sides show the same screen (an
+   instant cut to a new screen keeps its own still). The final file is
+   re-checked the way a viewer sees it: a still the clip probe missed is mapped
+   back to its source span, squeezed, and the edit is rendered again (at most
+   twice); one that survives fails the run with its time range.
+2. **Captions from text**, burned in (Chrome-rasterized; `*word*` = accent
+   colour). A locale is a text swap: `localized.<lang>.caption` + `--lang`
+   writes `<preset>.<lang>.mp4` from the **same clips**. Give the first scene a
+   caption — the first frame must carry the message on its own.
+3. **End card** (`endCard: {appName, icon, line, durationMs}`, default 2 s).
+3b. **Viewer pacing** (see "Watch it as a viewer first"): every hold lasts
+   at least `video.minHoldMs` (default 1500 ms), and every captioned scene runs
+   at least 1.2 s + 0.3 s per caption word (never under 3 s). The run fails,
+   naming the scene, rather than shipping a caption nobody can read.
+4. **Silent stereo AAC** track (both stores expect audio; no voiceover needed).
+5. **Layout** (`video.layout`): `fill` (the device video covers the canvas,
+   caption on a plate over the app. `auto` picks it only for a scene **without**
+   a caption, because a caption over a full-bleed app collides with the app's
+   own header text), `band` (portrait: caption band on
+   top, rounded device video below — e.g. iPhone footage into Play's 1080×1920),
+   `side` (landscape: caption panel left, device right). `auto` picks.
+6. **Duration**: the store window is enforced. Too short is always an error
+   (the engine never pads with stills — add a scene or lengthen a hold); too
+   long is an error unless `video.durationFit: "speed"` (all non-hold time
+   speeds up by one factor; the factor is in the report). The fit refuses to
+   push motion past `video.maxRate`: too much content for the window means
+   drop a scene (`inVideo: false`), never rush it. Plan for about 5–6 s per
+   captioned scene, so 3–4 scenes fill a 20–30 s preview and the rest go in
+   the screenshots. `video.minSec` /
+   `video.maxSec` narrow the store's window for your project (e.g. a 15–20 s
+   cut of a 30 s slot); fitting and the final validation both use the
+   narrower window.
+7. **Cutting a scene**: by default a clip runs from just before the first
+   recorded step to 600 ms after the last. `trim.endAfter: {label | command,
+   afterMs?}` ends it `afterMs` after the last matching step instead — e.g. on
+   the result card, before the flow taps Log and tidies up — and, unlike raw
+   `trim.startMs/endMs`, it still cuts in the right place after a re-record.
+
+| Preset | Size | Rules enforced |
+|---|---|---|
+| `app-store-preview` | 886×1920 | 15–30 s, 30 fps CFR, H.264 High ≤ 4.0, yuv420p, stereo AAC 44.1/48 kHz, ≤ 500 MB (iPhone 6.9"/6.7" slot) |
+| `app-store-preview-landscape` | 1920×886 | same |
+| `play-promo-portrait` | 1080×1920 | 30 fps H.264 + stereo AAC; < 30 s or > 2 min is a warning (Google's recommendation) — upload to YouTube, paste the URL in Play Console |
+| `play-promo-landscape` | 1920×1080 | same |
+
+Outputs per preset: the video, `<file>.poster.png` (opaque, exact size) and
+`<file>.report.json` (spec facts, every scene's segments with their rates, the
+hold windows, `posterTimeCode` in ASC's `HH:MM:SS:FF` — set it as the preview's
+poster frame; `video.posterAtMs`, default 0).
+
+### Screenshots (`store-screenshots`)
+
+```json
+"screenshots": {
+  "presets": ["ios-6.9", "play-phone"],
+  "shots": [
+    { "id": "voice", "still": "01-voice", "headline": "Say it. *Logged.*", "zoom": 0.95, "bleed": "bottom" },
+    { "id": "photo", "fromScene": { "scene": "photo", "atMs": 4200 }, "headline": "Snap a plate" }
+  ],
+  "featureGraphic": { "headline": "Log food by *voice*", "still": "01-voice" }
+},
+"brand": { "background": "#0d1b2a", "text": "#fff", "accent": "#7ee08a", "font": "Inter", "fontFile": "brand/Inter.ttf" }
+```
+
+- Source per shot: `still` (best), `frame` (any png/jpg) or `fromScene` (a
+  frame from a clip: `{scene, atMs}` in raw clip ms, or `{scene, label |
+  command, afterMs?}` — `afterMs` after that recorded step ends, which still
+  lands on the same moment after a re-record).
+- `zoom` = device width / canvas width (default 0.92; > 1 bleeds off both
+  sides); `bleed` `bottom` | `top` | `none`; `cropTop` drops the status bar;
+  `device` `iphone` | `android` | `tablet` | `none`.
+- **Readable at search size**: the report flags a screen under 70% of the
+  canvas width and a headline over 5 words. The first three shots are all a
+  search result shows — make them tell the story.
+- Presets: `ios-6.9` 1320×2868, `ios-6.5` 1242×2688, `ipad-13` 2064×2752,
+  `play-phone` 1080×1920, `play-tablet` 1600×2560; `featureGraphic` →
+  `play-feature-graphic` 1024×500. Every file is checked: exact size, opaque
+  24-bit RGB (stores reject alpha), byte cap, Play's 2:1 aspect rule.
+- `brand.fontFile` embeds a font so any script renders the same; `localized`
+  + `--lang` swaps headlines/subheads.
+
+### Resource etiquette
+
+Simulators, emulators and x264 at store bitrates are heavy. Record on an
+already-booted device, never boot more than one, and shut down what you
+booted (`--boot` does). On a shared machine, run `native-record` /
+`store-video` behind whatever heavy-job lock the machine uses.
+
+### Not (yet) covered
+
+- Narrated native demos: the `voice → compose` pipeline still records browser
+  takes only; native clips feed `store-video`, which is muted by design.
+- Physical devices: simulators/emulators only.

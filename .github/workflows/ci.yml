@@ -1,7 +1,8 @@
 name: ci
 
-# PR gate + main build status: typecheck + gitleaks secret scan + dependency
-# review. External PRs run only after maintainer approval (Actions setting).
+# PR gate + main build status: typecheck + gitleaks secret scan + unit tests +
+# MCP image check + dependency review. External PRs run only after maintainer
+# approval (Actions setting).
 # Never uses secrets; the workflow token is read-only. The push trigger keeps
 # the README build badge truthful for main.
 on:
@@ -22,19 +23,70 @@ jobs:
         with:
           fetch-depth: 0 # gitleaks scans full history
 
-      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
-          node-version: 22
+          node-version: 26
           cache: npm
 
       - run: npm ci
 
       - run: npm run typecheck
 
+      # devDependencies carry the latest @types/node; the engine supports Node
+      # down to package.json "engines". Typecheck again against that floor's
+      # own types: .github/node-floor pins them by lockfile and points typeRoots
+      # at them, so an API newer than the floor can't slip in.
+      - name: Typecheck against the supported Node floor's types
+        run: |
+          node -e 'const mm = (v) => v.replace(/^>=\s*/, "").split(".").slice(0, 2).join(".");
+            const floor = mm(require("./package.json").engines.node);
+            const types = mm(require("./.github/node-floor/package.json").devDependencies["@types/node"]);
+            if (floor !== types) {
+              console.error(`::error::.github/node-floor pins @types/node ${types}, but engines.node starts at ${floor}`);
+              process.exit(1);
+            }
+            console.log(`Node floor ${floor}: @types/node ${types}`);'
+          npm ci --prefix .github/node-floor --ignore-scripts --no-audit --no-fund
+          npx tsc --noEmit -p .github/node-floor/tsconfig.json
+
       - uses: gitleaks/gitleaks-action@e0c47f4f8be36e29cdc102c57e68cb5cbf0e8d1e # v3.0.0
         env:
           GITHUB_TOKEN: ${{ github.token }}
           GITLEAKS_ENABLE_COMMENTS: false # commenting would need PR write access
+
+  # Unit tests (no Chrome, no ffmpeg) on every supported LTS line: 22 is the
+  # floor, 26 the active LTS. The e2e render and MCP smoke tests still need a
+  # local machine.
+  unit:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        node: [22, 24, 26]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: ${{ matrix.node }}
+          cache: npm
+
+      - run: npm ci
+
+      - run: npm test
+
+  # The MCP-server image that directories (e.g. Glama) build from the
+  # Dockerfile: build it from this checkout (npm ci from the lockfile) and run
+  # the MCP handshake inside, so the Dockerfile, its base image and this
+  # commit's engine are checked together.
+  docker:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - run: docker build -t aidemo-mcp .
+
+      - run: node test/mcp-image.mjs aidemo-mcp
 
   dependency-review:
     if: github.event_name == 'pull_request'
